@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::mpsc,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -769,26 +770,56 @@ pub(super) async fn gaggimate_server() -> String {
 }
 
 async fn gaggimate_server_with_notes(notes: Value) -> String {
+    gaggimate_server_with_statuses(notes, Vec::new()).await.0
+}
+
+async fn gaggimate_server_with_statuses(
+    notes: Value,
+    statuses: Vec<Option<Value>>,
+) -> (String, mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("GaggiMate listener");
     let address = listener.local_addr().expect("GaggiMate address");
+    let (observed, requests) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        for _ in 0..9 {
+        let mut statuses = statuses.into_iter();
+        loop {
             let (mut stream, _) = listener.accept().await.expect("GaggiMate request");
             let mut prefix = [0_u8; 64];
             let length = stream.peek(&mut prefix).await.expect("request preview");
             if String::from_utf8_lossy(&prefix[..length]).starts_with("GET /ws") {
                 let mut socket = accept_async(stream).await.expect("WebSocket accepted");
+                socket
+                    .send(Message::Text(r#"{"tp":"evt:status","m":1}"#.into()))
+                    .await
+                    .expect("WebSocket mode");
+                let Some(status) = statuses.next().unwrap_or(Some(Value::Null)) else {
+                    socket.close(None).await.expect("close without live status");
+                    let _ = observed.send("status".into());
+                    continue;
+                };
+                socket
+                    .send(Message::Text(
+                        json!({"tp":"evt:status", "process":status})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .expect("WebSocket live status");
                 let request = socket
                     .next()
                     .await
                     .expect("WebSocket request")
-                    .expect("valid WebSocket message")
-                    .into_text()
-                    .expect("text WebSocket message");
+                    .expect("valid WebSocket message");
+                if request.is_close() {
+                    let _ = observed.send("status".into());
+                    continue;
+                }
+                let request = request.into_text().expect("text WebSocket message");
                 let request: serde_json::Value =
                     serde_json::from_str(&request).expect("JSON WebSocket request");
+                let _ = observed.send(request["tp"].as_str().expect("request type").into());
                 let rid = request["rid"].as_str().expect("request ID");
                 let response = match request["tp"].as_str() {
                     Some("req:profiles:list") => json!({
@@ -818,6 +849,9 @@ async fn gaggimate_server_with_notes(notes: Value) -> String {
                 let mut request = [0_u8; 1_024];
                 let length = stream.read(&mut request).await.expect("HTTP request read");
                 let request = String::from_utf8_lossy(&request[..length]);
+                if let Some(path) = request.split_whitespace().nth(1) {
+                    let _ = observed.send(path.into());
+                }
                 let (content_type, body) = if request.starts_with("GET /api/history/index.bin") {
                     ("application/octet-stream", history_index())
                 } else if request.starts_with("GET /api/history/000001.slog") {
@@ -837,7 +871,7 @@ async fn gaggimate_server_with_notes(notes: Value) -> String {
             }
         }
     });
-    format!("127.0.0.1:{}", address.port())
+    (format!("127.0.0.1:{}", address.port()), requests)
 }
 
 pub(super) fn configure_test_cloud(engine: &mut SyncEngine, api_url: &str) {

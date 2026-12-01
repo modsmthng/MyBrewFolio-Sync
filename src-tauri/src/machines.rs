@@ -22,7 +22,7 @@ mod account;
 use crate::{
     cloud::{CloudClient, CloudError},
     credentials::CredentialStore,
-    engine::{EngineError, SyncEngine},
+    engine::{EngineError, SyncAttempt, SyncEngine},
     local::normalize_host,
     store::{AppStore, MachineRecord, StoreError},
 };
@@ -632,25 +632,45 @@ impl MachineManager {
     }
 
     pub async fn sync_machine_detailed(&self, machine_id: &str) -> Result<(), MachineSyncError> {
-        let _account = self.account_gate.read().await;
-        let gate = self
-            .run_gates
-            .read()
-            .await
-            .get(machine_id)
-            .cloned()
-            .ok_or_else(|| {
-                MachineSyncError::Unavailable("Machine is not available locally".into())
-            })?;
-        let _run = gate.lock().await;
-        let engine = self
-            .engine(machine_id)
-            .await
-            .map_err(MachineSyncError::Unavailable)?;
-        engine
-            .sync_with_retries()
-            .await
-            .map_err(MachineSyncError::Engine)
+        let mut deferred_device_id = None;
+        loop {
+            let recheck_at = {
+                let _account = self.account_gate.read().await;
+                let gate = self
+                    .run_gates
+                    .read()
+                    .await
+                    .get(machine_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        MachineSyncError::Unavailable("Machine is not available locally".into())
+                    })?;
+                let _run = gate.lock().await;
+                let engine = self
+                    .engine(machine_id)
+                    .await
+                    .map_err(MachineSyncError::Unavailable)?;
+                if let Some(device_id) = &deferred_device_id {
+                    if device_id != &engine.device_id()? {
+                        return Err(MachineSyncError::Unavailable(
+                            "The machine connection changed while Sync was waiting".into(),
+                        ));
+                    }
+                }
+                match engine
+                    .sync_until_deferred(deferred_device_id.is_some())
+                    .await?
+                {
+                    SyncAttempt::Complete => return Ok(()),
+                    SyncAttempt::WaitingForBrew(recheck_at) => {
+                        deferred_device_id = Some(engine.device_id()?);
+                        recheck_at
+                    }
+                }
+            };
+            // Account changes and machine removal can proceed while a brew is active.
+            tokio::time::sleep_until(recheck_at).await;
+        }
     }
 
     pub async fn sync_machine(&self, machine_id: &str) -> Result<(), String> {

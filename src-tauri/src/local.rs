@@ -9,8 +9,12 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::{net::TcpStream, sync::mpsc::Sender};
-use tokio_tungstenite::{client_async, tungstenite::Message};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc::Sender,
+    time::{timeout_at, Instant},
+};
+use tokio_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
 use url::Url;
 use uuid::Uuid;
 
@@ -18,6 +22,35 @@ use crate::{
     binary::{parse_index, parse_shot, BinaryError},
     model::IndexEntry,
 };
+
+const BREW_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn brewing_from_status(message: &Value) -> Option<bool> {
+    if message["tp"].as_str() != Some("evt:status") {
+        return None;
+    }
+    match message.get("process") {
+        Some(Value::Null) => Some(false),
+        Some(process) => match process["a"].as_u64() {
+            Some(0) => Some(false),
+            Some(1) => match process["s"].as_str() {
+                Some("brew" | "infusion") => Some(true),
+                Some("grind") => Some(false),
+                _ => None,
+            },
+            _ => None,
+        },
+        // Older firmware combines mode and live telemetry and omits the
+        // process entirely when idle. Newer firmware sends state separately.
+        None if message["m"].is_number()
+            && message["ct"].is_number()
+            && message["pr"].is_number() =>
+        {
+            Some(false)
+        }
+        None => None,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum LocalError {
@@ -482,12 +515,7 @@ impl GaggiMateClient {
         self.websocket_request_inner(request_type, body, true).await
     }
 
-    async fn websocket_request_inner(
-        &self,
-        request_type: &str,
-        body: Value,
-        allow_error: bool,
-    ) -> Result<Value, LocalError> {
+    async fn open_websocket(&self) -> Result<WebSocketStream<TcpStream>, LocalError> {
         let url = Url::parse(&self.ws_url()).map_err(|_| LocalError::InvalidHost)?;
         let stream = tokio::time::timeout(
             Duration::from_secs(20),
@@ -498,9 +526,51 @@ impl GaggiMateClient {
         .map_err(|_| LocalError::Unreachable)?;
         // Use the original local hostname in the WebSocket handshake while
         // connecting to the validated, pinned private socket address.
-        let (mut socket, _) = client_async(url.as_str(), stream)
+        let (socket, _) = client_async(url.as_str(), stream)
             .await
             .map_err(|_| LocalError::Unreachable)?;
+        Ok(socket)
+    }
+
+    pub(crate) async fn brew_status(&self) -> Option<bool> {
+        let deadline = Instant::now() + BREW_STATUS_TIMEOUT;
+        let mut socket = timeout_at(deadline, self.open_websocket())
+            .await
+            .ok()?
+            .ok()?;
+        let brewing = timeout_at(deadline, async {
+            while let Some(Ok(message)) = socket.next().await {
+                match message {
+                    Message::Text(text) if text.len() <= 1024 * 1024 => {
+                        if let Ok(value) = serde_json::from_str(&text) {
+                            if let Some(brewing) = brewing_from_status(&value) {
+                                return Some(brewing);
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        let _ = timeout_at(deadline, socket.close(None)).await;
+        if brewing.is_some() {
+            self.report_reachable();
+        }
+        brewing
+    }
+
+    async fn websocket_request_inner(
+        &self,
+        request_type: &str,
+        body: Value,
+        allow_error: bool,
+    ) -> Result<Value, LocalError> {
+        let mut socket = self.open_websocket().await?;
         self.report_reachable();
         let rid = Uuid::new_v4().to_string();
         let mut request = body.as_object().cloned().unwrap_or_default();
@@ -751,6 +821,38 @@ mod tests {
         net::TcpListener,
         sync::mpsc,
     };
+
+    #[test]
+    fn brew_probe_distinguishes_live_process_status_from_a_mode_snapshot() {
+        for (frame, expected) in [
+            (json!({"tp":"evt:status","m":1}), None),
+            (json!({"tp":"evt:status","m":1,"ct":94,"pr":0}), Some(false)),
+            (json!({"tp":"evt:status","process":null}), Some(false)),
+            (
+                json!({"tp":"evt:status","process":{"a":0,"s":"brew"}}),
+                Some(false),
+            ),
+            (
+                json!({"tp":"evt:status","process":{"a":1,"s":"infusion"}}),
+                Some(true),
+            ),
+            (
+                json!({"tp":"evt:status","process":{"a":1,"s":"brew"}}),
+                Some(true),
+            ),
+            (
+                json!({"tp":"evt:status","process":{"a":1,"s":"grind"}}),
+                Some(false),
+            ),
+            (
+                json!({"tp":"evt:status","process":{"a":"1","s":"brew"}}),
+                None,
+            ),
+            (json!({"tp":"evt:other","process":null}), None),
+        ] {
+            assert_eq!(brewing_from_status(&frame), expected, "{frame}");
+        }
+    }
 
     #[test]
     fn unsupported_shot_format_is_reported_separately() {

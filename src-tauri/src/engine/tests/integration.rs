@@ -1,11 +1,11 @@
 use super::super::hash_value;
 use super::{
-    cloud_server, configure_test_cloud, connect_test_engine, gaggimate_server, sync_object,
-    test_engine,
+    cloud_server, configure_test_cloud, connect_test_engine, gaggimate_server,
+    gaggimate_server_with_statuses, sync_object, test_engine,
 };
 use crate::{local::GaggiMateClient, model::OAuthTokens};
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -346,6 +346,95 @@ async fn sync_once_reads_gaggimate_queues_all_item_kinds_and_flushes_the_batch()
     assert_eq!((status.profiles, status.shots, status.notes), (1, 1, 1));
     assert_eq!(engine.store.pending_count().expect("empty queue"), 0);
     assert_eq!(engine.store.failure_count().expect("no failures"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn brewing_defers_machine_reads_until_a_status_check_after_thirty_seconds() {
+    // Keep virtual time under explicit control while the fixtures do real socket I/O.
+    let clock = tokio::spawn(async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+    });
+    let (mut engine, _directory) = test_engine();
+    let (mut other, _other_directory) = test_engine();
+    let response = r#"{"source":{"initialSyncConfiguredAt":"2026-08-01T00:00:00Z"},"items":[],"operations":[],"results":[{"index":0,"status":"created"},{"index":1,"status":"created"},{"index":2,"status":"created"}]}"#;
+    let api_url = cloud_server(vec![response; 40]).await;
+    configure_test_cloud(&mut engine, &api_url);
+    connect_test_engine(&engine);
+    connect_test_engine(&other);
+    other.cloud = engine.cloud.clone();
+
+    let (host, mut machine_requests) = gaggimate_server_with_statuses(
+        json!({"text":"brew note"}),
+        vec![
+            Some(json!({"a":1,"s":"infusion"})),
+            Some(json!({"a":1,"s":"brew"})),
+            None,
+            Some(json!({"a":0,"s":"brew"})),
+        ],
+    )
+    .await;
+    engine.set_host(&host).await.expect("brew machine host");
+    let (other_host, mut other_requests) =
+        gaggimate_server_with_statuses(json!({"text":"other note"}), vec![None]).await;
+    other
+        .set_host(&other_host)
+        .await
+        .expect("other machine host");
+
+    // Reserve one of the two shared slots. The other machine can sync only if
+    // the brewing machine releases the remaining slot while it waits.
+    let _occupied_slot = engine.cloud.full_sync_slot().await;
+    let sync = engine.sync_with_retries();
+    let scenario = async {
+        assert_eq!(machine_requests.recv().await.as_deref(), Some("status"));
+        // Account operations can take the machine locks during the wait, and
+        // a second sync request shares the existing deadline.
+        drop(engine.pause_operations().await);
+        assert!(matches!(
+            engine.sync_until_deferred(false).await.expect("pending sync"),
+            super::super::SyncAttempt::WaitingForBrew(at)
+                if at == tokio::time::Instant::now() + Duration::from_secs(30)
+        ));
+        tokio::time::advance(Duration::from_secs(29)).await;
+        other
+            .sync_once()
+            .await
+            .expect("other machine syncs without live status");
+        assert!(std::iter::from_fn(|| other_requests.try_recv().ok())
+            .any(|path| path == "/api/history/index.bin"));
+        assert!(other.status().await.last_sync_at.is_some());
+        assert!(machine_requests.try_recv().is_err());
+        let status = engine.status().await;
+        assert!(status.machine_reachable);
+        assert!(status.last_sync_at.is_none());
+        assert!(status.last_error.is_none());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            assert_eq!(machine_requests.recv().await.as_deref(), Some("status"));
+            drop(engine.pause_operations().await);
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert!(machine_requests.try_recv().is_err());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(machine_requests.recv().await.as_deref(), Some("status"));
+        while let Some(path) = machine_requests.recv().await {
+            if path == "/api/history/index.bin" {
+                break;
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(95), async {
+        tokio::join!(sync, scenario)
+    })
+    .await
+    .expect("brew wait and both syncs complete within the simulated time");
+    result.expect("original sync resumes after brewing");
+    assert!(engine.status().await.last_sync_at.is_some());
+    clock.abort();
 }
 
 #[tokio::test]

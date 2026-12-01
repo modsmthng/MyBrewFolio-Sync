@@ -5,6 +5,7 @@ use std::{
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use tokio::time::{sleep_until, Instant as TokioInstant};
 
 use crate::{
     cloud::CloudError,
@@ -21,6 +22,19 @@ use super::{
     NOTES_WRITE_ATTEMPTS, NOTES_WRITE_RETRY_DELAYS, TWO_WAY_NOTES_PROTOCOL_ANNOUNCED_SETTING,
     TWO_WAY_NOTES_PROTOCOL_VERSION,
 };
+
+const BREW_CHECK_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+pub(crate) enum SyncAttempt {
+    Complete,
+    WaitingForBrew(TokioInstant),
+}
+
+pub(super) struct DeferredBrew {
+    host: String,
+    device_id: String,
+    recheck_at: TokioInstant,
+}
 
 struct NotesScanOptions {
     full_notes: bool,
@@ -630,28 +644,55 @@ impl SyncEngine {
     }
 
     pub async fn sync_once(&self) -> Result<(), EngineError> {
-        self.sync_once_with_retry_policy(UnreachableErrorState::Final)
-            .await
+        let mut after_brew_wait = false;
+        while let SyncAttempt::WaitingForBrew(recheck_at) = self
+            .sync_once_with_retry_policy(UnreachableErrorState::Final, after_brew_wait)
+            .await?
+        {
+            sleep_until(recheck_at).await;
+            after_brew_wait = true;
+        }
+        Ok(())
+    }
+
+    async fn defer_for_brew(&self, host: &str, device_id: &str) -> SyncAttempt {
+        let recheck_at = TokioInstant::now() + BREW_CHECK_INTERVAL;
+        *self.deferred_brew.lock().await = Some(DeferredBrew {
+            host: host.into(),
+            device_id: device_id.into(),
+            recheck_at,
+        });
+        SyncAttempt::WaitingForBrew(recheck_at)
     }
 
     pub(super) async fn sync_once_with_retry_policy(
         &self,
         unreachable_error_state: UnreachableErrorState,
-    ) -> Result<(), EngineError> {
-        let guard = self.sync_lock.try_lock().map_err(|_| EngineError::Busy)?;
-        let _full_sync_slot = self.cloud.full_sync_slot().await;
-        let device_id = self
-            .store
-            .setting("device_id")?
-            .ok_or(CloudError::Revoked)?;
-        {
-            let mut status = self.status.write().await;
-            status.syncing = true;
-        }
+        after_brew_wait: bool,
+    ) -> Result<SyncAttempt, EngineError> {
+        let guard = if after_brew_wait {
+            // A scheduled and a manual sync can wake at the same deadline.
+            self.sync_lock.lock().await
+        } else {
+            self.sync_lock.try_lock().map_err(|_| EngineError::Busy)?
+        };
+        let device_id = self.device_id()?;
         let host = self
             .store
             .setting("machine_host")?
             .unwrap_or_else(|| "gaggimate.local".into());
+        let deferred = self
+            .deferred_brew
+            .lock()
+            .await
+            .as_ref()
+            .filter(|brew| brew.host == host && brew.device_id == device_id)
+            .map(|brew| brew.recheck_at);
+        if let Some(recheck_at) = deferred.filter(|at| *at > TokioInstant::now()) {
+            return Ok(SyncAttempt::WaitingForBrew(recheck_at));
+        }
+        let _full_sync_slot = self.cloud.full_sync_slot().await;
+        self.status.write().await.syncing = true;
         let (reachable_sender, mut reachable_receiver) = tokio::sync::mpsc::channel(1);
         let result_future = async {
             let (state, cloud_unreachable) = match self.cloud.state(&device_id).await {
@@ -670,6 +711,21 @@ impl SyncEngine {
                 }
                 Err(error) => return Err(error.into()),
             };
+            let local = match GaggiMateClient::new(&host) {
+                Ok(local) => local.with_reachability_notifier(reachable_sender.clone()),
+                Err(LocalError::Unreachable) if deferred.is_some() => {
+                    return Ok(self.defer_for_brew(&host, &device_id).await);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let brewing = {
+                let _machine_guard = self.profile_store_lock.lock().await;
+                local.brew_status().await
+            };
+            if brewing == Some(true) || (brewing.is_none() && deferred.is_some()) {
+                return Ok(self.defer_for_brew(&host, &device_id).await);
+            }
+            *self.deferred_brew.lock().await = None;
             let configured = state
                 .get("source")
                 .and_then(|source| {
@@ -679,8 +735,6 @@ impl SyncEngine {
                 })
                 .is_some_and(|value| !value.is_null());
             let first_sync = self.status().await.last_sync_at.is_none();
-            let local =
-                GaggiMateClient::new(&host)?.with_reachability_notifier(reachable_sender.clone());
             self.process_profile_store_operations(&local, &device_id, 0)
                 .await?;
             // Maintenance is optional on older firmware/API deployments. Its read/report
@@ -700,7 +754,7 @@ impl SyncEngine {
                     .heartbeat(&device_id, true, None, None, None)
                     .await?;
                 self.mark_machine_reachable().await;
-                return Ok(());
+                return Ok(SyncAttempt::Complete);
             }
             // An in-place app update keeps the device ID. Advertise the new
             // protocol before its first repaired empty-Notes batch reaches
@@ -786,7 +840,7 @@ impl SyncEngine {
             status.last_error_code = warning_code.map(str::to_string);
             status.last_error_at = warning_code.map(|_| api_timestamp(Utc::now()));
             status.issues = self.store.failures().unwrap_or_default();
-            Ok::<(), EngineError>(())
+            Ok::<SyncAttempt, EngineError>(SyncAttempt::Complete)
         };
         tokio::pin!(result_future);
         let result = loop {
@@ -883,7 +937,9 @@ impl SyncEngine {
                 .await;
         }
         self.status.write().await.syncing = false;
-        self.schedule_changed.notify_one();
+        if !matches!(result, Ok(SyncAttempt::WaitingForBrew(_))) {
+            self.schedule_changed.notify_one();
+        }
         drop(guard);
         result
     }

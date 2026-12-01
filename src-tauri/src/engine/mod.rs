@@ -29,6 +29,8 @@ mod schedule;
 mod state;
 mod sync;
 
+pub(crate) use sync::SyncAttempt;
+
 pub(super) const MAX_SYNC_BATCH_ITEMS: usize = 25;
 // The API accepts 8 MiB batches. Keep a margin so metadata added by a future
 // client version cannot turn an otherwise valid queue entry into a rejected
@@ -615,6 +617,7 @@ pub struct SyncEngine {
     status: RwLock<AppStatus>,
     control_lock: Mutex<()>,
     sync_lock: Mutex<()>,
+    deferred_brew: Mutex<Option<sync::DeferredBrew>>,
     profile_store_lock: Mutex<()>,
     schedule_changed: Notify,
 }

@@ -5,8 +5,8 @@ use std::{future::Future, time::Duration as StdDuration};
 use serde_json::Value;
 
 use super::{
-    CloudError, EngineError, SyncEngine, DEFAULT_SYNC_INTERVAL_SECONDS, SYNC_INTERVAL_SECONDS,
-    SYNC_RETRY_DELAY,
+    CloudError, EngineError, SyncAttempt, SyncEngine, DEFAULT_SYNC_INTERVAL_SECONDS,
+    SYNC_INTERVAL_SECONDS, SYNC_RETRY_DELAY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,14 +63,14 @@ fn scheduled_wait_seconds(interval_seconds: u64, initial_sync_configured: bool) 
     }
 }
 
-async fn run_retry_policy<E, Attempt, AttemptFuture, IsRetryable, Wait, WaitFuture>(
+async fn run_retry_policy<T, E, Attempt, AttemptFuture, IsRetryable, Wait, WaitFuture>(
     mut attempt: Attempt,
     is_retryable: IsRetryable,
     mut wait: Wait,
-) -> Result<(), E>
+) -> Result<T, E>
 where
     Attempt: FnMut(usize) -> AttemptFuture,
-    AttemptFuture: Future<Output = Result<(), E>>,
+    AttemptFuture: Future<Output = Result<T, E>>,
     IsRetryable: Fn(&E) -> bool,
     Wait: FnMut(StdDuration) -> WaitFuture,
     WaitFuture: Future<Output = ()>,
@@ -78,7 +78,7 @@ where
     let mut failed_attempts = 0;
     loop {
         match attempt(failed_attempts).await {
-            Ok(()) => return Ok(()),
+            Ok(result) => return Ok(result),
             Err(error) if !is_retryable(&error) => return Err(error),
             Err(error) => {
                 failed_attempts += 1;
@@ -161,16 +161,30 @@ impl SyncEngine {
     }
 
     pub async fn sync_with_retries(&self) -> Result<(), EngineError> {
+        let mut after_brew_wait = false;
+        while let SyncAttempt::WaitingForBrew(recheck_at) =
+            self.sync_until_deferred(after_brew_wait).await?
+        {
+            tokio::time::sleep_until(recheck_at).await;
+            after_brew_wait = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn sync_until_deferred(
+        &self,
+        after_brew_wait: bool,
+    ) -> Result<SyncAttempt, EngineError> {
         let already_reported = matches!(
             self.status().await.last_error_code.as_deref(),
             Some("GAGGIMATE_UNREACHABLE" | "GAGGIMATE_UNREACHABLE_RETRYING")
         );
         run_retry_policy(
             |prior_failures| {
-                self.sync_once_with_retry_policy(unreachable_error_state(
-                    prior_failures,
-                    already_reported,
-                ))
+                self.sync_once_with_retry_policy(
+                    unreachable_error_state(prior_failures, already_reported),
+                    after_brew_wait,
+                )
             },
             retryable,
             tokio::time::sleep,
@@ -294,7 +308,7 @@ mod tests {
         let result = run_retry_policy(
             |_| {
                 attempts.set(attempts.get() + 1);
-                ready(Err("temporary"))
+                ready(Err::<(), _>("temporary"))
             },
             |_| true,
             |delay| {
@@ -312,7 +326,7 @@ mod tests {
         let result = run_retry_policy(
             |_| {
                 terminal_attempts.set(terminal_attempts.get() + 1);
-                ready(Err("authentication"))
+                ready(Err::<(), _>("authentication"))
             },
             |error| *error != "authentication",
             |_| {

@@ -65,7 +65,9 @@ open a network port.
   5, 10, 20 or 60 minutes under Account → MyBrewFolio Sync. It applies to all machines and
   installations. Each machine runs its own timer so an unavailable machine cannot delay another
   machine's next cycle. The interval controls shot, profile and Notes scans; the five-minute due
-  markers run only when that machine's cycle starts. Manual sync still starts now.
+  markers run only when that machine's cycle starts. At the start of an automatic or manual sync,
+  a short WebSocket status check detects an active brew. Sync checks again every 30 seconds until
+  that machine is free, while other machines can keep syncing.
 - A failed whole cycle is retried immediately, then up to two more times at 30-second intervals.
   After both delayed retries fail, the selected interval resumes. Authentication and revoked-device
   errors stop the retry sequence; item-level failures that leave the cycle successful retain their

@@ -1,6 +1,6 @@
 [package]
 name = "mybrewfolio-sync"
-version = "0.6.8"
+version = "0.6.9"
 default-run = "mybrewfolio-sync"
 description = "GaggiMate to MyBrewFolio synchronization companion"
 authors = ["André Tolksdorf"]
@@ -81,3 +81,4 @@ windows = { version = "0.61.3", features = ["ApplicationModel", "Foundation"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

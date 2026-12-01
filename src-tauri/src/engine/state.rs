@@ -84,6 +84,7 @@ impl SyncEngine {
             }),
             control_lock: Mutex::new(()),
             sync_lock: Mutex::new(()),
+            deferred_brew: Mutex::new(None),
             profile_store_lock: Mutex::new(()),
             schedule_changed: tokio::sync::Notify::new(),
         })
@@ -247,7 +248,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub(super) fn device_id(&self) -> Result<String, EngineError> {
+    pub(crate) fn device_id(&self) -> Result<String, EngineError> {
         self.store
             .setting("device_id")?
             .ok_or_else(|| CloudError::Revoked.into())
