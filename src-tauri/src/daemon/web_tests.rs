@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::*;
-use axum::{body::to_bytes, http::Request as HttpRequest, Extension};
+use super::{router, WebState};
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::{header, Request as HttpRequest, StatusCode},
+    response::Response,
+    Extension,
+};
 use mybrewfolio_sync_lib::{
     credentials::{CredentialStore, EncryptedFileCredentialStore},
+    machines::MachineManager,
     model::{OAuthTokens, SyncObject},
     store::{AppStore, MachineRecord},
 };
+use serde_json::{json, Value};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 fn fixture() -> (WebState, tempfile::TempDir) {

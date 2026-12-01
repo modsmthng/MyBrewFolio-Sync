@@ -900,40 +900,7 @@ impl SyncEngine {
                 drop(guard);
                 return result;
             }
-            let message = error.to_string();
-            let error_code = error.heartbeat_code();
-            let error_at = api_timestamp(Utc::now());
-            let local_unreachable = error_code == "GAGGIMATE_UNREACHABLE";
-            let suppress_error =
-                local_unreachable && unreachable_error_state == UnreachableErrorState::Suppress;
-            let (machine_reachable, last_sync_at) = {
-                let mut status = self.status.write().await;
-                status.machine_reachable = error.machine_reachable();
-                if !suppress_error {
-                    status.last_error = Some(message.clone());
-                    status.last_error_code = Some(
-                        if local_unreachable
-                            && unreachable_error_state == UnreachableErrorState::Retrying
-                        {
-                            "GAGGIMATE_UNREACHABLE_RETRYING".to_string()
-                        } else {
-                            error_code.to_string()
-                        },
-                    );
-                    status.last_error_at = Some(error_at);
-                }
-                status.sync_progress = None;
-                (status.machine_reachable, status.last_sync_at.clone())
-            };
-            let _ = self
-                .cloud
-                .heartbeat(
-                    &device_id,
-                    machine_reachable,
-                    last_sync_at.as_deref(),
-                    Some(error_code),
-                    None,
-                )
+            self.report_sync_failure(&device_id, error, unreachable_error_state)
                 .await;
         }
         self.status.write().await.syncing = false;
@@ -942,5 +909,48 @@ impl SyncEngine {
         }
         drop(guard);
         result
+    }
+
+    async fn report_sync_failure(
+        &self,
+        device_id: &str,
+        error: &EngineError,
+        unreachable_error_state: UnreachableErrorState,
+    ) {
+        let message = error.to_string();
+        let error_code = error.heartbeat_code();
+        let error_at = api_timestamp(Utc::now());
+        let local_unreachable = error_code == "GAGGIMATE_UNREACHABLE";
+        let suppress_error =
+            local_unreachable && unreachable_error_state == UnreachableErrorState::Suppress;
+        let (machine_reachable, last_sync_at) = {
+            let mut status = self.status.write().await;
+            status.machine_reachable = error.machine_reachable();
+            if !suppress_error {
+                status.last_error = Some(message);
+                status.last_error_code = Some(
+                    if local_unreachable
+                        && unreachable_error_state == UnreachableErrorState::Retrying
+                    {
+                        "GAGGIMATE_UNREACHABLE_RETRYING".to_string()
+                    } else {
+                        error_code.to_string()
+                    },
+                );
+                status.last_error_at = Some(error_at);
+            }
+            status.sync_progress = None;
+            (status.machine_reachable, status.last_sync_at.clone())
+        };
+        let _ = self
+            .cloud
+            .heartbeat(
+                device_id,
+                machine_reachable,
+                last_sync_at.as_deref(),
+                Some(error_code),
+                None,
+            )
+            .await;
     }
 }

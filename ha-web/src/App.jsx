@@ -16,25 +16,28 @@ function Machine({ machine, act, busy }) {
     if (previous.current.host !== machine.machineHost) setHost(machine.machineHost);
     previous.current = { name: machine.name, host: machine.machineHost };
   }, [machine.name, machine.machineHost]);
+  let statusLabel = 'Not reachable';
+  if (machine.syncing) statusLabel = 'Synchronizing…';
+  else if (machine.machineReachable) statusLabel = 'Reachable';
   return <section className="card">
     <header className="machine-heading"><h2>{machine.name}</h2>
-      <span className="badge">{machine.syncing ? 'Synchronizing…' : machine.machineReachable ? 'Reachable' : 'Not reachable'}</span>
+      <span className="badge">{statusLabel}</span>
     </header>
     <p className="muted">{machine.lastSyncAt ? `Last sync: ${new Date(machine.lastSyncAt).toLocaleString()}` : 'Not synced yet'}</p>
-    {machine.lastError && <p role="status" className="error">{machine.lastError}</p>}
+    {machine.lastError && <p role="status" className="error">{/* NOSONAR intentional live status */}{machine.lastError}</p>}
     {!machine.initialSyncConfigured && <p>Choose your import preference in <a href={ACCOUNT} {...external}>MyBrewFolio</a> to start the first sync.</p>}
     <form onSubmit={event => { event.preventDefault(); act({ action: 'renameMachine', machineId: machine.machineId, name }); }}>
       <label>Machine name<input value={name} maxLength={24} required onInput={event => setName(event.target.value)} /></label>
-      <button disabled={busy || name === machine.name}>Save name</button>
+      <button type="submit" disabled={busy || name === machine.name}>Save name</button>
     </form>
     <form onSubmit={event => { event.preventDefault(); act({ action: 'setHost', machineId: machine.machineId, host }); }}>
       <label>Local address<input value={host} required autoCapitalize="off" spellCheck={false} onInput={event => setHost(event.target.value)} /></label>
-      <button disabled={busy || host === machine.machineHost}>Save address</button>
+      <button type="submit" disabled={busy || host === machine.machineHost}>Save address</button>
     </form>
     <p className="muted">{machine.shots} brews · {machine.profiles} profiles · {machine.notes} notes</p>
     <div className="actions"><a href={ACCOUNT} {...external}>Sync settings in MyBrewFolio ↗</a>
       <button className="text-button" disabled={busy} onClick={() => setRemove(true)}>Remove connection</button></div>
-    {remove && <div className="confirmation" role="group" aria-label={`Remove ${machine.name}`}>
+    {remove && <div className="confirmation" role="group" aria-label={`Remove ${machine.name}`}>{/* NOSONAR named group for confirmation actions */}
       <p>Disconnect this installation from {machine.name}? Your MyBrewFolio history and the machine's content remain available.</p>
       <div className="actions"><button disabled={busy} onClick={async () => {
         if (await act({ action: 'removeMachine', machineId: machine.machineId, confirm: true })) setRemove(false);
@@ -68,7 +71,7 @@ function AddMachine({ machines, act, busy, loadMachines }) {
         {!machines.length && <p className="muted">No unconnected machines listed. Refresh the list or create a new machine.</p>}
       </> : <label>New machine name<input value={name} required maxLength={24} onInput={event => setName(event.target.value)} /></label>}
       <label>Local address<input value={host} placeholder="192.168.1.42 or gaggimate.local" required autoCapitalize="off" spellCheck={false} onInput={event => setHost(event.target.value)} /></label>
-      <button className="primary" disabled={busy || (mode === 'existing' && !machineId)}>Connect machine</button>
+      <button type="submit" className="primary" disabled={busy || (mode === 'existing' && !machineId)}>Connect machine</button>
     </form>
   </section>;
 }
@@ -94,7 +97,7 @@ export function App() {
       catch (error) { if (active) setConnectionError(error.message); }
       if (active) timer = setTimeout(poll, 4000);
     };
-    poll();
+    void poll();
     return () => { active = false; clearTimeout(timer); };
   }, []);
   const loadMachines = async () => {
@@ -103,7 +106,7 @@ export function App() {
   };
   const setupState = snapshot?.setup?.state;
   const ready = Boolean(snapshot?.status?.connected && ['ready', 'machine_selection'].includes(setupState));
-  useEffect(() => { if (ready) loadMachines(); else setAccountMachines([]); }, [ready]);
+  useEffect(() => { if (ready) void loadMachines(); else setAccountMachines([]); }, [ready]);
   const act = async body => {
     setBusy(true); setError(''); setNotice('');
     try {
@@ -125,19 +128,22 @@ export function App() {
     <p className="intro">Connect your GaggiMate machines to your private MyBrewFolio library.</p>
     {connectionError && <p className="error" role="alert">{connectionError}</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {notice && <p role="status">{notice} <a href={ACCOUNT} {...external}>Open account ↗</a></p>}
-    {!snapshot && !connectionError && <p role="status">Loading Sync…</p>}
+    {notice && <p role="status">{/* NOSONAR intentional live status */}
+      {notice} <a href={ACCOUNT} {...external}>Open account ↗</a>
+    </p>}
+    {!snapshot && !connectionError && <p role="status">{/* NOSONAR intentional live status */}Loading Sync…</p>}
     {snapshot && !ready && <section className="card"><h2>{status.connected ? 'Preparing your account' : 'Connect MyBrewFolio'}</h2>
-      {setupState === 'error' && <p className="error" role="status">{snapshot.setup.error} Retrying automatically.</p>}
-      {setupState === 'starting' && <p role="status">Starting the connection…</p>}
+      {setupState === 'error' && <p className="error" role="status">{/* NOSONAR intentional live status */}{snapshot.setup.error} Retrying automatically.</p>}
+      {setupState === 'starting' && <p role="status">{/* NOSONAR intentional live status */}Starting the connection…</p>}
       {setupState === 'pairing' && <>
         <p>Sign in in a new browser tab. This page updates automatically after approval. Unused links expire after ten minutes and renew automatically.</p>
-        {verificationUrl ? <a className="button primary" href={verificationUrl} {...external}>Connect MyBrewFolio ↗</a> : <p role="status">Waiting for a valid connection link…</p>}
+        {verificationUrl ? <a className="button primary" href={verificationUrl} {...external}>Connect MyBrewFolio ↗</a>
+          : <p role="status">{/* NOSONAR intentional live status */}Waiting for a valid connection link…</p>}
       </>}
       {!status.connected && ['disconnected', 'ready', 'machine_selection'].includes(setupState) && <button className="primary" disabled={busy} onClick={() => act({ action: 'connect' })}>Connect MyBrewFolio</button>}
     </section>}
     {ready && <>
-      <p className="connected" role="status">MyBrewFolio account connected · {attached.length} machine(s)</p>
+      <p className="connected" role="status">{/* NOSONAR intentional live status */}MyBrewFolio account connected · {attached.length} machine(s)</p>
       {attached.map(machine => <Machine key={machine.machineId} machine={machine} act={act} busy={busy} />)}
       <AddMachine machines={accountMachines.filter(machine => !ids.has(machine.id))} act={act} busy={busy} loadMachines={loadMachines} />
       <section className="card"><h2>Sync preferences</h2><p>Manage matching, schedules, Notes, backups, conflicts and recovery in MyBrewFolio.</p><a className="button primary" href={ACCOUNT} {...external}>Open MyBrewFolio Sync settings ↗</a></section>
