@@ -1,14 +1,14 @@
 {
-  "version": "0.6.8",
-  "sha": "88c915c00f91803cd2c5fc18391b1493a1f6fb9a",
-  "image": "ghcr.io/modsmthng/mybrewfolio-sync-ha:0.6.8",
-  "digest": "sha256:9d3fe8402a4d34bef8d8363c6ee79a4be46f98ed7a24d0052567a157c4131ca9",
+  "version": "0.6.10",
+  "sha": "19da157d4a8f279267217511b7912b071908eba5",
+  "image": "ghcr.io/modsmthng/mybrewfolio-sync-ha:0.6.10",
+  "digest": "sha256:141994ed46eccaef36faaee1b0d1ca6e1c7e086bf48fa358d240fd7d2a3a8586",
   "testedPlatforms": [
     "linux/amd64",
     "linux/arm64"
   ],
   "platformDigests": {
-    "linux/amd64": "sha256:26df489e3df538d8011a9d93f633e910dfc12b2b4a78dc8e08d3fdbbc69cde84",
-    "linux/arm64": "sha256:0eb0f3a742376521226a7d01e005ac43027bae4b4ff775321de0f1c265204cf4"
+    "linux/amd64": "sha256:bc408557c8f6f6142394f4152298ecaf26f8f55295fcda671463ba09998b4092",
+    "linux/arm64": "sha256:4334a9d1926a7767947b81df79ae21bb95b5308abb33a8efe36ebdcb295e9f46"
   }
 }
