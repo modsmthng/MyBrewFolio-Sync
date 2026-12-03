@@ -295,7 +295,7 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'MyBrewFolio Sync __VERSION__'
-          releaseBody: 'Profile selection and favorites can be applied independently. Installation reports when the GaggiMate favorite limit is reached.'
+          releaseBody: 'Security updates for desktop, Docker, and Home Assistant. On Linux, the desktop launcher now passes browser sign-in callback links to Sync.'
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false
