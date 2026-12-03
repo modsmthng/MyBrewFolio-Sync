@@ -327,7 +327,8 @@ jobs:
               test -x "$CHECK_DIR/usr/bin/mybrewfolio-sync"
               DESKTOP_FILE="$(find "$CHECK_DIR" -type f -name '*.desktop' -print -quit)"
               test -n "$DESKTOP_FILE"
-              grep -qx 'Exec=mybrewfolio-sync' "$DESKTOP_FILE"
+              grep -Fxq 'Exec=mybrewfolio-sync %U' "$DESKTOP_FILE"
+              grep -Fxq 'MimeType=x-scheme-handler/mybrewfolio-sync' "$DESKTOP_FILE"
               ;;
             windows-latest)
               test -f "src-tauri/target/release/mybrewfolio-sync.exe"

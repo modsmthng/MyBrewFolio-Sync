@@ -22,7 +22,7 @@
     "test:ha-release": "node --test tests/ha-release.test.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.0.0",
     "@tauri-apps/plugin-deep-link": "^2.0.0",
     "@tauri-apps/plugin-opener": "^2.0.0",
@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.0",
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "^2.13.0",
     "@testing-library/preact": "^3.2.4",
     "@vitest/coverage-v8": "^4.1.12",
     "jsdom": "^26.1.0",
