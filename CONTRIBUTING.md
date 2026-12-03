@@ -4,7 +4,7 @@ Contributions are welcome. Open an issue first for substantial behavior or proto
 
 ## Development
 
-Install Node.js 24, the stable Rust toolchain, and the platform dependencies for Tauri 2. Then run:
+Install Node.js 24, stable Rust (1.92 or newer), and the platform dependencies for Tauri 2 for desktop development. Headless and Home Assistant container builds use Rust 1.86. Then run:
 
 ```sh
 npm ci
