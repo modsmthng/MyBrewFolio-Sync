@@ -303,7 +303,7 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'MyBrewFolio Sync __VERSION__'
-          releaseBody: 'Hardens deferred Profile Store installs with confirmation of saved profile contents and renewable operation leases. Verifies that Notes writes still target the original GaggiMate brew.'
+          releaseBody: 'Security and reliability fixes for Notes sync and Profile Store installs.'
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false
