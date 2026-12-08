@@ -219,6 +219,9 @@ jobs:
             MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID=${{ vars.MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID }}
 
   release:
+    # Store updater signing secrets only in sync-updater-signing and restrict
+    # that environment to authorized release tags in repository settings.
+    environment: ${{ github.event_name == 'push' && 'sync-updater-signing' || 'sync-release-dry-run' }}
     needs: versions
     if: github.repository == 'modsmthng/MyBrewFolio-Sync'
     permissions:
@@ -257,13 +260,9 @@ jobs:
         env:
           OAUTH_CLIENT_ID: ${{ vars.MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID }}
           UPDATER_PUBLIC_KEY: ${{ vars.MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY }}
-          UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           test -n "$OAUTH_CLIENT_ID" || { echo 'Missing MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID repository variable'; exit 1; }
           test -n "$UPDATER_PUBLIC_KEY" || { echo 'Missing MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY repository variable'; exit 1; }
-          test -n "$UPDATER_PRIVATE_KEY" || { echo 'Missing TAURI_SIGNING_PRIVATE_KEY repository secret'; exit 1; }
-          test -n "$UPDATER_PRIVATE_KEY_PASSWORD" || { echo 'Missing TAURI_SIGNING_PRIVATE_KEY_PASSWORD repository secret'; exit 1; }
           printf '%s' "$UPDATER_PUBLIC_KEY" | base64 --decode | grep -q '^untrusted comment: minisign public key:' || {
             echo 'MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY is not a complete Tauri updater public key'
             exit 1
@@ -283,6 +282,15 @@ jobs:
           fi
           test "$EXPECTED_VERSION" = "$TAURI_VERSION" || { echo 'The release version does not match tauri.conf.json'; exit 1; }
           test "$EXPECTED_VERSION" = "$CARGO_VERSION" || { echo 'The release version does not match Cargo.toml'; exit 1; }
+      - name: Verify updater signing configuration
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$UPDATER_PRIVATE_KEY" || { echo 'Missing TAURI_SIGNING_PRIVATE_KEY in sync-updater-signing'; exit 1; }
+          test -n "$UPDATER_PRIVATE_KEY_PASSWORD" || { echo 'Missing TAURI_SIGNING_PRIVATE_KEY_PASSWORD in sync-updater-signing'; exit 1; }
       - uses: tauri-apps/tauri-action@v1
         if: github.event_name == 'push'
         env:
@@ -304,12 +312,11 @@ jobs:
           args: ${{ matrix.args }}
       - name: Build release artifacts without creating a release
         if: github.event_name == 'workflow_dispatch'
+        shell: bash
         env:
           MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID: ${{ vars.MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID }}
           MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY: ${{ vars.MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri build -- ${{ matrix.args }}
+        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.args }}
       - name: Verify packaged desktop entrypoint
         shell: bash
         run: |

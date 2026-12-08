@@ -301,10 +301,13 @@ Required GitHub repository configuration:
 |---|---|
 | Variable | `MYBREWFOLIO_SYNC_OAUTH_CLIENT_ID` |
 | Variable | `MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY` |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY` |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
+| Environment secret in `sync-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY` |
+| Environment secret in `sync-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
 | Variable | `MYBREWFOLIO_MSIX_IDENTITY_NAME` |
 | Variable | `MYBREWFOLIO_MSIX_PUBLISHER` |
 
-Release signing secrets are unavailable to workflows triggered from forks. Releases remain drafts
-until their installers and signed updater metadata have been reviewed.
+The `sync-updater-signing` environment accepts release tags and requires approval by the repository
+owner. Keep both signing secrets in that environment and in the encrypted operator backup. After
+moving the existing key and password, remove their repository-level copies. Manual dry runs build
+without updater signing. Releases remain drafts until their installers and signed updater metadata
+have been reviewed.
