@@ -302,6 +302,7 @@ async fn execute_auth_multi(
         }
         Some("wait") => {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let mut shown_approval = None;
             loop {
                 match manager
                     .poll_device_oauth_and_authorize(Some("GaggiMate".into()))
@@ -309,6 +310,12 @@ async fn execute_auth_multi(
                 {
                     Ok(true) => break Ok(json!({"ok": true, "connected": true})),
                     Ok(false) if tokio::time::Instant::now() < deadline => {
+                        if let Some(url) = manager.installation_approval_url().await {
+                            if shown_approval.as_ref() != Some(&url) {
+                                eprintln!("Approve the Sync installation in your MyBrewFolio browser session: {url}");
+                                shown_approval = Some(url);
+                            }
+                        }
                         tokio::time::sleep(Duration::from_secs(5)).await
                     }
                     Ok(false) => {

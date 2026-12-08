@@ -10,6 +10,9 @@ use tokio::sync::Mutex;
 use url::Url;
 
 mod auth;
+mod installation_approval;
+
+pub(crate) use auth::DesktopOAuthCallback;
 
 use crate::{
     credentials::CredentialStore,
@@ -28,6 +31,10 @@ pub enum CloudError {
     DeviceAuthorizationExchangeFailed,
     #[error("This Sync installation is no longer authorized")]
     Revoked,
+    #[error("This Sync installation was disconnected. A new installation must be registered.")]
+    InstallationRotated,
+    #[error("Approve this Sync installation in your MyBrewFolio browser session")]
+    InstallationApprovalRequired,
     #[error("Your MyBrewFolio connection needs to be renewed")]
     ReauthRequired,
     #[error("MyBrewFolio could not verify this Sync installation")]
@@ -156,6 +163,7 @@ pub struct CloudClient {
     http: reqwest::Client,
     credentials: Arc<dyn CredentialStore>,
     refresh_lock: Mutex<()>,
+    installation_approval: Mutex<Option<installation_approval::InstallationApproval>>,
     // Every engine belonging to one installation shares this client. Keep the
     // limit here so control actions and direct UI syncs count too.
     full_sync_slots: tokio::sync::Semaphore,
@@ -173,6 +181,7 @@ impl CloudClient {
             http,
             credentials,
             refresh_lock: Mutex::new(()),
+            installation_approval: Mutex::new(None),
             full_sync_slots: tokio::sync::Semaphore::new(2),
         })
     }
@@ -191,21 +200,19 @@ impl CloudClient {
         platform: &str,
         app_version: &str,
     ) -> Result<DeviceRegistration, CloudError> {
-        let request = self
-            .authorized(reqwest::Method::POST, "/v1/sync/devices")
-            .await?
-            .json(&json!({
-                "installationId": installation_id,
-                "name": name,
-                "platform": platform,
-                "appVersion": app_version,
-                "capabilities": companion_capabilities()
-            }));
-        let response = self.send_authorized(request).await?;
-        if !response.status().is_success() {
-            log_http_failure("device registration", response).await;
-            return Err(CloudError::Rejected);
-        }
+        let response = self
+            .send_installation_registration(
+                installation_id,
+                "/v1/sync/devices",
+                json!({
+                    "installationId": installation_id,
+                    "name": name,
+                    "platform": platform,
+                    "appVersion": app_version,
+                    "capabilities": companion_capabilities()
+                }),
+            )
+            .await?;
         let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
         let device = body.get("device").ok_or(CloudError::Rejected)?;
         Ok(DeviceRegistration {
@@ -224,21 +231,18 @@ impl CloudClient {
     }
 
     pub async fn register_installation(&self, installation_id: &str) -> Result<(), CloudError> {
-        let request = self
-            .authorized(reqwest::Method::POST, "/v1/sync/installations")
-            .await?
-            .json(&json!({
+        self.send_installation_registration(
+            installation_id,
+            "/v1/sync/installations",
+            json!({
                 "installationId": installation_id,
                 "name": crate::engine::installation_name(),
                 "platform": crate::engine::platform(),
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "capabilities": companion_capabilities(),
-            }));
-        let response = self.send_authorized(request).await?;
-        if !response.status().is_success() {
-            log_http_failure("installation registration", response).await;
-            return Err(CloudError::Rejected);
-        }
+            }),
+        )
+        .await?;
         Ok(())
     }
 

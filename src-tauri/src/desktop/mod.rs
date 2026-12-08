@@ -356,14 +356,41 @@ async fn complete_oauth(
     engine: State<'_, Arc<SyncEngine>>,
     manager: State<'_, Arc<MachineManager>>,
     callback_url: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let initial_name = manager
         .registry()
         .setting("pending_machine_name")
         .map_err(|error| error.to_string())?;
-    manager
-        .complete_oauth_and_authorize(&callback_url, initial_name)
-        .await?;
+    let mut result = match manager
+        .complete_oauth_and_authorize(&callback_url, initial_name.clone())
+        .await
+    {
+        Ok(false) => return Ok(false),
+        Ok(true) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        if let Some(approval) = manager.installation_approval_url().await {
+            app.opener()
+                .open_url(approval.as_str(), None::<&str>)
+                .map_err(|error| error.to_string())?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if manager.installation_approval_url().await.as_ref() != Some(&approval) {
+                    return Err(
+                        "The Sync installation approval changed. Start the connection again."
+                            .into(),
+                    );
+                }
+                result = manager.after_oauth_authorized(initial_name.clone()).await;
+                if result.is_ok() || manager.installation_approval_url().await.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    result?;
     manager
         .registry()
         .remove_setting("pending_machine_name")
@@ -380,7 +407,7 @@ async fn complete_oauth(
         let _ = manager.sync_all().await;
         emit_status(&handle, &manager.primary()).await;
     });
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]

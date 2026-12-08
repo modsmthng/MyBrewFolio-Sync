@@ -890,24 +890,28 @@ export function App() {
     const refreshInBackground = () => { void refresh(); };
     refreshInBackground();
     const poll = setInterval(refreshInBackground, 1000);
-    const handleUrls = urls => {
+    const handleUrls = async urls => {
       // The desktop app's configured redirect URI is validated in Rust. Keep
       // this frontend check scheme agnostic so isolated development bundles
       // (for example mybrewfolio-sync-dev://) can complete the same flow.
-      const callback = urls?.find(value => {
+      for (const callback of urls ?? []) {
         try {
-          const url = new URL(value);
-          return url.hostname === 'oauth' && url.pathname === '/callback';
+          const url = new URL(callback);
+          if (url.hostname !== 'oauth' || url.pathname !== '/callback') continue;
         } catch {
-          return false;
+          continue;
         }
-      });
-      if (callback) {
-        setOauthError('');
-        setDisconnectNotice(null);
-        invoke('complete_oauth', { callbackUrl: callback })
-          .then(refresh)
-          .catch(error => setOauthError(`MyBrewFolio could not finish connecting this installation: ${String(error)}`));
+        try {
+          if (await invoke('complete_oauth', { callbackUrl: callback })) {
+            setOauthError('');
+            setDisconnectNotice(null);
+            await refresh();
+            return;
+          }
+        } catch (error) {
+          setOauthError(`MyBrewFolio could not finish connecting this installation: ${String(error)}`);
+          return;
+        }
       }
     };
     getCurrent().then(handleUrls).catch(() => {});

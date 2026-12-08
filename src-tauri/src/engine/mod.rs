@@ -573,6 +573,10 @@ impl EngineError {
                 "SYNC_DEVICE_AUTH_EXCHANGE_FAILED"
             }
             Self::Cloud(CloudError::Revoked) => "SYNC_DEVICE_REVOKED",
+            Self::Cloud(CloudError::InstallationRotated) => "SYNC_INSTALLATION_REVOKED",
+            Self::Cloud(CloudError::InstallationApprovalRequired) => {
+                "SYNC_INSTALLATION_APPROVAL_REQUIRED"
+            }
             Self::Cloud(CloudError::ReauthRequired) => "SYNC_REAUTH_REQUIRED",
             Self::Cloud(CloudError::AuthenticationRejected) => "SYNC_AUTH_REJECTED",
             Self::Cloud(CloudError::Unreachable) => "MYBREWFOLIO_UNREACHABLE",

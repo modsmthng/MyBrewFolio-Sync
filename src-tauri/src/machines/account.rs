@@ -1,15 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{MachineManager, MachineRecord};
-use crate::engine::SyncEngine;
+use crate::{cloud::CloudError, engine::SyncEngine};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Arc},
 };
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 impl MachineManager {
+    pub async fn installation_approval_url(&self) -> Option<url::Url> {
+        self.cloud.installation_approval_url().await
+    }
+
+    async fn register_current_installation(&self) -> Result<String, String> {
+        let mut id = self.installation_id().map_err(|error| error.to_string())?;
+        let result = self.cloud.register_installation(&id).await;
+        if matches!(result, Err(CloudError::InstallationRotated)) {
+            id = Uuid::new_v4().to_string();
+            self.registry
+                .set_setting("installation_id", &id)
+                .map_err(|error| error.to_string())?;
+            self.cloud
+                .register_installation(&id)
+                .await
+                .map_err(|error| error.to_string())?;
+        } else {
+            result.map_err(|error| error.to_string())?;
+        }
+        Ok(id)
+    }
+
     pub async fn after_account_connected(&self) -> Result<(), String> {
         let _account = self.account_gate.write().await;
         self.stop_all_workers().await;
@@ -85,11 +108,7 @@ impl MachineManager {
         self.registry
             .remove_setting("reconnect_required_reason")
             .map_err(|error| error.to_string())?;
-        let installation_id = self.installation_id().map_err(|error| error.to_string())?;
-        self.cloud
-            .register_installation(&installation_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.register_current_installation().await?;
         Ok(())
     }
 
@@ -118,8 +137,23 @@ impl MachineManager {
         &self,
         callback_url: &str,
         initial_name: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if !self
+            .primary
+            .matches_pending_oauth_callback(callback_url)
+            .await
+        {
+            return Ok(false);
+        }
         let _account = self.account_gate.write().await;
+        let Some(authorization) = self
+            .primary
+            .claim_oauth_callback(callback_url)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
         self.stop_all_workers().await;
         let engine_map = self.engines.read().await;
         let engines = self.known_engines(&engine_map);
@@ -130,12 +164,13 @@ impl MachineManager {
         }
         let authorized = self
             .primary
-            .complete_oauth_session(callback_url)
+            .exchange_oauth_callback(authorization)
             .await
             .map_err(|error| error.to_string());
         drop(pauses);
         authorized?;
-        self.after_oauth_authorized_inner(initial_name).await
+        self.after_oauth_authorized_inner(initial_name).await?;
+        Ok(true)
     }
 
     #[cfg(feature = "headless")]
@@ -159,8 +194,11 @@ impl MachineManager {
             .map_err(|error| error.to_string());
         drop(pauses);
         if authorized? {
-            self.after_oauth_authorized_inner(initial_name).await?;
-            Ok(true)
+            match self.after_oauth_authorized_inner(initial_name).await {
+                Ok(()) => Ok(true),
+                Err(_) if self.installation_approval_url().await.is_some() => Ok(false),
+                Err(error) => Err(error),
+            }
         } else {
             Ok(false)
         }
@@ -212,7 +250,12 @@ impl MachineManager {
             .map_err(|error| error.to_string())?
             .is_some();
         if connected && !initialized {
-            self.after_oauth_authorized_inner(initial_name).await?;
+            if let Err(error) = self.after_oauth_authorized_inner(initial_name).await {
+                if let Some(approval) = self.installation_approval_url().await {
+                    return Ok((Some(approval.into()), false));
+                }
+                return Err(error);
+            }
         }
         Ok((url, connected))
     }
@@ -231,11 +274,7 @@ impl MachineManager {
         initial_name: Option<String>,
     ) -> Result<(), String> {
         self.auth_loss_handled.store(false, Ordering::SeqCst);
-        let installation_id = self.installation_id().map_err(|error| error.to_string())?;
-        self.cloud
-            .register_installation(&installation_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        let installation_id = self.register_current_installation().await?;
         let remote = self
             .cloud
             .list_machines(&installation_id)

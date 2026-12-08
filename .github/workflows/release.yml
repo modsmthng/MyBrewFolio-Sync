@@ -295,7 +295,7 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'MyBrewFolio Sync __VERSION__'
-          releaseBody: 'Security updates for desktop, Docker, and Home Assistant. On Linux, the desktop launcher now passes browser sign-in callback links to Sync.'
+          releaseBody: 'Fixes desktop OAuth callback handling and installation recovery after revocation. Bounds local machine responses and WebSocket requests.'
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false

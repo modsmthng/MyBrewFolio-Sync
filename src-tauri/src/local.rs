@@ -24,6 +24,9 @@ use crate::{
 };
 
 const BREW_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const WEBSOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const HISTORY_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const SETTINGS_BODY_LIMIT: usize = 256 * 1024;
 
 fn brewing_from_status(message: &Value) -> Option<bool> {
     if message["tp"].as_str() != Some("evt:status") {
@@ -95,6 +98,31 @@ fn shot_parse_error(id: u32, error: BinaryError) -> LocalError {
         BinaryError::UnsupportedVersion(version) => LocalError::UnsupportedShotFormat(version),
         _ => LocalError::InvalidShot(id),
     }
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, LocalError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(LocalError::InvalidData);
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| LocalError::InvalidData)?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(LocalError::InvalidData);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn private_address(address: IpAddr) -> bool {
@@ -303,14 +331,7 @@ impl GaggiMateClient {
             return Err(LocalError::Unreachable);
         }
         self.report_reachable();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| LocalError::InvalidData)?;
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err(LocalError::InvalidData);
-        }
-        Ok(bytes.to_vec())
+        read_bounded_body(response, HISTORY_BODY_LIMIT).await
     }
 
     pub async fn shot_index(&self) -> Result<Vec<IndexEntry>, LocalError> {
@@ -334,13 +355,7 @@ impl GaggiMateClient {
         if !response.status().is_success() || !self.response_is_local(&response) {
             return Err(LocalError::Unreachable);
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| LocalError::InvalidData)?;
-        if bytes.len() > 256 * 1024 {
-            return Err(LocalError::InvalidData);
-        }
+        let bytes = read_bounded_body(response, SETTINGS_BODY_LIMIT).await?;
         let settings: Value =
             serde_json::from_slice(&bytes).map_err(|_| LocalError::InvalidData)?;
         maintenance_settings(&settings)
@@ -517,13 +532,9 @@ impl GaggiMateClient {
 
     async fn open_websocket(&self) -> Result<WebSocketStream<TcpStream>, LocalError> {
         let url = Url::parse(&self.ws_url()).map_err(|_| LocalError::InvalidHost)?;
-        let stream = tokio::time::timeout(
-            Duration::from_secs(20),
-            TcpStream::connect(self.socket_address),
-        )
-        .await
-        .map_err(|_| LocalError::Unreachable)?
-        .map_err(|_| LocalError::Unreachable)?;
+        let stream = TcpStream::connect(self.socket_address)
+            .await
+            .map_err(|_| LocalError::Unreachable)?;
         // Use the original local hostname in the WebSocket handshake while
         // connecting to the validated, pinned private socket address.
         let (socket, _) = client_async(url.as_str(), stream)
@@ -570,18 +581,24 @@ impl GaggiMateClient {
         body: Value,
         allow_error: bool,
     ) -> Result<Value, LocalError> {
-        let mut socket = self.open_websocket().await?;
+        let deadline = Instant::now() + WEBSOCKET_REQUEST_TIMEOUT;
+        let mut socket = timeout_at(deadline, self.open_websocket())
+            .await
+            .map_err(|_| LocalError::Unreachable)??;
         self.report_reachable();
         let rid = Uuid::new_v4().to_string();
         let mut request = body.as_object().cloned().unwrap_or_default();
         request.insert("tp".into(), json!(request_type));
         request.insert("rid".into(), json!(rid));
-        socket
-            .send(Message::Text(Value::Object(request).to_string().into()))
-            .await
-            .map_err(|_| LocalError::Unreachable)?;
+        timeout_at(
+            deadline,
+            socket.send(Message::Text(Value::Object(request).to_string().into())),
+        )
+        .await
+        .map_err(|_| LocalError::Unreachable)?
+        .map_err(|_| LocalError::Unreachable)?;
         let expected = format!("res:{}", request_type.trim_start_matches("req:"));
-        let response = tokio::time::timeout(Duration::from_secs(20), async {
+        let response = timeout_at(deadline, async {
             while let Some(message) = socket.next().await {
                 let message = message.map_err(|_| LocalError::Unreachable)?;
                 let text = message.into_text().map_err(|_| LocalError::InvalidData)?;
@@ -604,7 +621,7 @@ impl GaggiMateClient {
         })
         .await
         .map_err(|_| LocalError::Unreachable)??;
-        let _ = socket.close(None).await;
+        let _ = timeout_at(deadline, socket.close(None)).await;
         Ok(response)
     }
 
@@ -964,6 +981,42 @@ mod tests {
         client.bytes("/status").await.expect("successful response");
         assert!(receiver.try_recv().is_ok());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_body_accepts_the_limit_with_or_without_a_content_length() {
+        for (headers_and_body, limit, accepted) in [
+            ("Content-Length: 4\r\n\r\nABCD", 4, true),
+            ("Content-Length: 4\r\n\r\nABCD", 3, false),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n2\r\nAB\r\n2\r\nCD\r\n0\r\n\r\n",
+                4,
+                true,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n2\r\nAB\r\n2\r\nCD\r\n0\r\n\r\n",
+                3,
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                stream.read(&mut request).await.unwrap();
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{headers_and_body}");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let response = reqwest::get(format!("http://{address}")).await.unwrap();
+            let result = read_bounded_body(response, limit).await;
+            if accepted {
+                assert_eq!(result.unwrap(), b"ABCD");
+            } else {
+                assert!(matches!(result, Err(LocalError::InvalidData)));
+            }
+        }
     }
 
     #[test]

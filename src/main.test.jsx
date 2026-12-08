@@ -646,6 +646,21 @@ describe('Sync interface', () => {
       expect(invoke).toHaveBeenCalledWith('complete_oauth', { callbackUrl: callback });
     });
 
+  it('continues to the current OAuth link when native verification ignores an earlier one', async () => {
+    const earlier = 'mybrewfolio-sync://oauth/callback?code=earlier';
+    const current = 'mybrewfolio-sync://oauth/callback?code=current';
+    getCurrent.mockResolvedValue([earlier, current]);
+    invoke.mockImplementation((command, args) => {
+      if (command === 'get_status') return Promise.resolve({ ...status, connected: false });
+      if (command === 'complete_oauth') return Promise.resolve(args.callbackUrl === current);
+      return Promise.resolve(undefined);
+    });
+    render(<App />);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('complete_oauth', { callbackUrl: current }));
+    expect(invoke).toHaveBeenCalledWith('complete_oauth', { callbackUrl: earlier });
+    expect(screen.queryByText(/could not finish connecting this installation/)).toBeNull();
+  });
+
   it('explains when a local disconnect cannot remove credentials', async () => {
     let refreshCount = 0;
     invoke.mockImplementation(command => {

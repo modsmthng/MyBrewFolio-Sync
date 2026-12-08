@@ -2,7 +2,10 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::{
-    cloud::{DeviceAuthorizationInfo, PendingDeviceAuthorization},
+    cloud::{
+        CloudError, DesktopOAuthCallback, DeviceAuthorizationInfo, PendingDeviceAuthorization,
+        PendingOAuth,
+    },
     store::StoreError,
 };
 
@@ -11,8 +14,14 @@ use super::{
     TWO_WAY_NOTES_PROTOCOL_VERSION,
 };
 
+pub(crate) struct ClaimedDesktopOAuth {
+    code: String,
+    pending: PendingOAuth,
+}
+
 impl SyncEngine {
     pub async fn begin_oauth(&self) -> Result<url::Url, EngineError> {
+        self.cloud.clear_installation_approval().await;
         let (url, pending) = self.cloud.authorization()?;
         *self.pending_oauth.lock().await = Some(pending);
         Ok(url)
@@ -27,18 +36,58 @@ impl SyncEngine {
     /// installations select or create a machine only after seeing this account's
     /// existing machine list.
     pub async fn complete_oauth_session(&self, callback: &str) -> Result<(), EngineError> {
-        let pending = self
-            .pending_oauth
+        let authorization = self
+            .claim_oauth_callback(callback)
+            .await?
+            .ok_or(EngineError::OAuthState)?;
+        self.exchange_oauth_callback(authorization).await
+    }
+
+    pub(crate) async fn matches_pending_oauth_callback(&self, callback: &str) -> bool {
+        self.pending_oauth
             .lock()
             .await
-            .take()
-            .ok_or(EngineError::OAuthState)?;
-        self.cloud.complete_authorization(callback, pending).await?;
+            .as_ref()
+            .is_some_and(|pending| {
+                self.cloud
+                    .desktop_oauth_callback(callback, pending)
+                    .is_some()
+            })
+    }
+
+    pub(crate) async fn claim_oauth_callback(
+        &self,
+        callback: &str,
+    ) -> Result<Option<ClaimedDesktopOAuth>, EngineError> {
+        let mut pending = self.pending_oauth.lock().await;
+        let Some(callback) = pending
+            .as_ref()
+            .and_then(|pending| self.cloud.desktop_oauth_callback(callback, pending))
+        else {
+            return Ok(None);
+        };
+        let pending = pending.take().ok_or(EngineError::OAuthState)?;
+        match callback {
+            DesktopOAuthCallback::Authorized(code) => {
+                Ok(Some(ClaimedDesktopOAuth { code, pending }))
+            }
+            DesktopOAuthCallback::Denied => Err(CloudError::OAuth.into()),
+        }
+    }
+
+    pub(crate) async fn exchange_oauth_callback(
+        &self,
+        authorization: ClaimedDesktopOAuth,
+    ) -> Result<(), EngineError> {
+        self.cloud
+            .exchange_desktop_oauth_code(&authorization.code, &authorization.pending)
+            .await?;
         Ok(())
     }
 
     pub async fn begin_device_oauth(&self) -> Result<DeviceAuthorizationInfo, EngineError> {
         let _auth = self.pending_oauth.lock().await;
+        self.cloud.clear_installation_approval().await;
         let (info, pending) = self.cloud.begin_device_authorization().await?;
         self.store.remove_setting("headless_pairing_disabled")?;
         self.store.set_setting(
@@ -100,13 +149,13 @@ impl SyncEngine {
     }
 
     async fn register_connected_device(&self) -> Result<(), EngineError> {
-        let installation_id = self
+        let mut installation_id = self
             .store
             .setting("installation_id")?
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         self.store
             .set_setting("installation_id", &installation_id)?;
-        let device = self
+        let registration = self
             .cloud
             .register_device(
                 &installation_id,
@@ -114,7 +163,22 @@ impl SyncEngine {
                 platform(),
                 env!("CARGO_PKG_VERSION"),
             )
-            .await?;
+            .await;
+        let device = if matches!(registration, Err(CloudError::InstallationRotated)) {
+            installation_id = Uuid::new_v4().to_string();
+            self.store
+                .set_setting("installation_id", &installation_id)?;
+            self.cloud
+                .register_device(
+                    &installation_id,
+                    installation_name(),
+                    platform(),
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .await?
+        } else {
+            registration?
+        };
         if self
             .store
             .setting("source_id")?

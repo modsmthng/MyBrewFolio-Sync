@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+pub(crate) enum DesktopOAuthCallback {
+    Authorized(String),
+    Denied,
+}
+
 impl CloudClient {
     fn authorization_for_redirect(
         &self,
@@ -80,25 +85,52 @@ impl CloudClient {
         ))
     }
 
-    pub async fn complete_authorization(
+    pub(crate) fn desktop_oauth_callback(
         &self,
         callback: &str,
-        pending: PendingOAuth,
-    ) -> Result<(), CloudError> {
-        let url = Url::parse(callback).map_err(|_| CloudError::OAuth)?;
-        let redirect_uri = Url::parse(&self.config.redirect_uri).map_err(|_| CloudError::OAuth)?;
+        pending: &PendingOAuth,
+    ) -> Option<DesktopOAuthCallback> {
+        let url = Url::parse(callback).ok()?;
+        let redirect_uri = Url::parse(&self.config.redirect_uri).ok()?;
         if url.scheme() != redirect_uri.scheme()
             || url.host_str() != redirect_uri.host_str()
+            || url.port() != redirect_uri.port()
             || url.path() != redirect_uri.path()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
         {
-            return Err(CloudError::OAuth);
+            return None;
         }
-        let parameters: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-        if parameters.get("state") != Some(&pending.state) || parameters.contains_key("error") {
-            return Err(CloudError::OAuth);
+
+        let (mut state, mut code, mut error) = (None, None, None);
+        for (key, value) in url.query_pairs() {
+            let slot = match key.as_ref() {
+                "state" => &mut state,
+                "code" => &mut code,
+                "error" => &mut error,
+                _ => continue,
+            };
+            if value.is_empty() || slot.replace(value).is_some() {
+                return None;
+            }
         }
-        let code = parameters.get("code").ok_or(CloudError::OAuth)?;
-        self.exchange_authorization_code(code, &pending, &self.config.redirect_uri)
+        if state.as_deref() != Some(pending.state.as_str()) {
+            return None;
+        }
+        match (code, error) {
+            (Some(code), None) => Some(DesktopOAuthCallback::Authorized(code.into_owned())),
+            (None, Some(_)) => Some(DesktopOAuthCallback::Denied),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn exchange_desktop_oauth_code(
+        &self,
+        code: &str,
+        pending: &PendingOAuth,
+    ) -> Result<(), CloudError> {
+        self.exchange_authorization_code(code, pending, &self.config.redirect_uri)
             .await
     }
 

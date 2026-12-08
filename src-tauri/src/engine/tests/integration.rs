@@ -1,7 +1,8 @@
 use super::super::hash_value;
 use super::{
-    cloud_server, configure_test_cloud, connect_test_engine, gaggimate_server,
-    gaggimate_server_with_statuses, sync_object, test_engine,
+    cloud_server, cloud_server_with_statuses, configure_test_cloud, connect_test_engine,
+    gaggimate_server, gaggimate_server_with_history, gaggimate_server_with_statuses, sync_object,
+    test_engine,
 };
 use crate::{local::GaggiMateClient, model::OAuthTokens};
 use serde_json::json;
@@ -127,6 +128,62 @@ async fn temporary_cloud_failure_keeps_account_data_and_credentials() {
         .setting("reconnect_required_reason")
         .expect("reason read")
         .is_none());
+}
+
+#[tokio::test]
+async fn initial_shot_queue_resumes_in_batches_after_a_temporary_upload_failure() {
+    let (mut engine, _directory) = test_engine();
+    connect_test_engine(&engine);
+    let batch_size = super::super::MAX_SYNC_BATCH_ITEMS;
+    let total_shots = 2 * batch_size + 3;
+    let total_items = total_shots + 1; // One profile and no Notes to upload.
+    let accepted = |count| {
+        let results: Vec<_> = (0..count)
+            .map(|index| json!({"index": index, "status": "created"}))
+            .collect();
+        json!({"results": results}).to_string()
+    };
+    let full_batch = accepted(batch_size);
+    let last_batch = accepted(total_items % batch_size);
+    let api_url = cloud_server_with_statuses(vec![
+        ("200 OK", &full_batch),
+        ("503 Service Unavailable", "{}"),
+        ("200 OK", &full_batch),
+        ("200 OK", &last_batch),
+    ])
+    .await;
+    configure_test_cloud(&mut engine, &api_url);
+    let (host, _requests) =
+        gaggimate_server_with_history(json!({}), vec![], total_shots as u32).await;
+    let local = GaggiMateClient::new(&host).expect("local client");
+    let skipped = engine
+        .queue_local_changes(&local, &json!({"items": []}))
+        .await
+        .unwrap();
+    assert!(skipped.is_empty());
+    let queued = engine.store.pending(total_items + 1).unwrap();
+    assert_eq!(queued.len(), total_items);
+    assert_eq!(
+        queued.iter().filter(|item| item.kind == "shot").count(),
+        total_shots
+    );
+
+    assert!(engine
+        .flush_queue_with_progress("device-1", None)
+        .await
+        .is_err());
+    assert_eq!(
+        engine.store.pending_count().unwrap(),
+        total_items - batch_size
+    );
+    assert_eq!(
+        engine
+            .flush_queue_with_progress("device-1", None)
+            .await
+            .unwrap(),
+        (0, total_items - batch_size)
+    );
+    assert_eq!(engine.store.pending_count().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -499,12 +556,31 @@ async fn session_only_oauth_leaves_machine_selection_to_the_manager() {
     ])
     .await;
     configure_test_cloud(&mut browser, &browser_url);
+    let previous_login = browser.begin_oauth().await.expect("previous login starts");
+    let previous_state = previous_login
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.into_owned())
+        .expect("previous OAuth state");
     let login_url = browser.begin_oauth().await.expect("browser OAuth starts");
     let state = login_url
         .query_pairs()
         .find(|(key, _)| key == "state")
         .map(|(_, value)| value.into_owned())
         .expect("OAuth state");
+    let previous_callback =
+        format!("mybrewfolio-sync://oauth/callback?code=previous-code&state={previous_state}");
+    assert!(
+        !browser
+            .matches_pending_oauth_callback(&previous_callback)
+            .await
+    );
+    assert!(browser
+        .claim_oauth_callback(&previous_callback)
+        .await
+        .unwrap()
+        .is_none());
+
     browser
         .complete_oauth_session(&format!(
             "mybrewfolio-sync://oauth/callback?code=browser-code&state={state}"

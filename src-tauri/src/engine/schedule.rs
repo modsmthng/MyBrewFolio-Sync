@@ -41,6 +41,8 @@ fn retryable(error: &EngineError) -> bool {
                     | CloudError::DeviceAuthorizationRejected
                     | CloudError::DeviceAuthorizationExchangeFailed
                     | CloudError::Revoked
+                    | CloudError::InstallationRotated
+                    | CloudError::InstallationApprovalRequired
                     | CloudError::ReauthRequired
                     | CloudError::AuthenticationRejected
             )

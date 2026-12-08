@@ -1,0 +1,21 @@
+{
+  "productName": "MyBrewFolio Sync Dev",
+  "identifier": "com.mybrewfolio.sync.dev",
+  "app": {
+    "windows": [
+      {
+        "title": "MyBrewFolio Sync Dev"
+      }
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["mybrewfolio-sync-dev"]
+      }
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "mybrewfolio-sync"
-version = "0.6.11"
+version = "0.6.12"
 dependencies = [
  "axum",
  "base64 0.22.1",

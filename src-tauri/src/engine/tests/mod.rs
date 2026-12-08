@@ -21,7 +21,7 @@ use chrono::{Duration, TimeZone, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::mpsc,
 };
@@ -697,21 +697,40 @@ pub(super) fn test_engine() -> (SyncEngine, tempfile::TempDir) {
 }
 
 pub(super) async fn cloud_server(responses: Vec<&str>) -> String {
+    cloud_server_with_statuses(responses.into_iter().map(|body| ("200 OK", body)).collect()).await
+}
+
+async fn cloud_server_with_statuses(responses: Vec<(&str, &str)>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("cloud listener");
     let address = listener.local_addr().expect("cloud address");
     let responses = responses
         .into_iter()
-        .map(str::to_string)
+        .map(|(status, body)| (status.to_owned(), body.to_owned()))
         .collect::<Vec<_>>();
     tokio::spawn(async move {
-        for body in responses {
+        for (status, body) in responses {
             let (mut stream, _) = listener.accept().await.expect("cloud request");
-            let mut request = [0_u8; 8_192];
-            let _ = stream.read(&mut request).await.expect("cloud request read");
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                assert!(reader.read_line(&mut line).await.expect("request header") > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().expect("request length");
+                    }
+                }
+                line.clear();
+            }
+            let mut request = vec![0_u8; content_length];
+            reader.read_exact(&mut request).await.expect("request body");
             let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             stream
@@ -723,24 +742,25 @@ pub(super) async fn cloud_server(responses: Vec<&str>) -> String {
     format!("http://{address}")
 }
 
-pub(super) fn history_index() -> Vec<u8> {
-    let mut bytes = vec![0_u8; 32 + 128];
+fn history_index(shot_count: u32) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 32 + 128 * shot_count as usize];
     bytes[0..4].copy_from_slice(&0x5844_4953_u32.to_le_bytes());
     bytes[6..8].copy_from_slice(&128_u16.to_le_bytes());
-    bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
-    let entry = 32;
-    bytes[entry..entry + 4].copy_from_slice(&1_u32.to_le_bytes());
-    bytes[entry + 4..entry + 8].copy_from_slice(&1_735_689_600_u32.to_le_bytes());
-    bytes[entry + 8..entry + 12].copy_from_slice(&300_u32.to_le_bytes());
-    bytes[entry + 12..entry + 14].copy_from_slice(&180_u16.to_le_bytes());
-    bytes[entry + 14] = 4;
-    bytes[entry + 15] = 1;
-    bytes[entry + 16..entry + 25].copy_from_slice(b"profile-1");
-    bytes[entry + 48..entry + 60].copy_from_slice(b"Test profile");
+    bytes[8..12].copy_from_slice(&shot_count.to_le_bytes());
+    for (id, entry) in (1..=shot_count).zip(bytes[32..].chunks_exact_mut(128)) {
+        entry[..4].copy_from_slice(&id.to_le_bytes());
+        entry[4..8].copy_from_slice(&1_735_689_600_u32.to_le_bytes());
+        entry[8..12].copy_from_slice(&300_u32.to_le_bytes());
+        entry[12..14].copy_from_slice(&180_u16.to_le_bytes());
+        entry[14] = 4;
+        entry[15] = 1;
+        entry[16..25].copy_from_slice(b"profile-1");
+        entry[48..60].copy_from_slice(b"Test profile");
+    }
     bytes
 }
 
-pub(super) fn history_shot() -> Vec<u8> {
+fn history_shot(id: u32) -> Vec<u8> {
     let mut bytes = vec![0_u8; 512 + 30];
     bytes[0..4].copy_from_slice(&0x544f_4853_u32.to_le_bytes());
     bytes[4] = 8;
@@ -748,7 +768,7 @@ pub(super) fn history_shot() -> Vec<u8> {
     bytes[6..8].copy_from_slice(&512_u16.to_le_bytes());
     bytes[8..10].copy_from_slice(&250_u16.to_le_bytes());
     bytes[12..16].copy_from_slice(&0x3fff_u32.to_le_bytes());
-    bytes[16..20].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&id.to_le_bytes());
     bytes[20..24].copy_from_slice(&300_u32.to_le_bytes());
     bytes[24..28].copy_from_slice(&1_735_689_600_u32.to_le_bytes());
     bytes[28..37].copy_from_slice(b"profile-1");
@@ -776,6 +796,14 @@ async fn gaggimate_server_with_notes(notes: Value) -> String {
 async fn gaggimate_server_with_statuses(
     notes: Value,
     statuses: Vec<Option<Value>>,
+) -> (String, mpsc::UnboundedReceiver<String>) {
+    gaggimate_server_with_history(notes, statuses, 1).await
+}
+
+async fn gaggimate_server_with_history(
+    notes: Value,
+    statuses: Vec<Option<Value>>,
+    shot_count: u32,
 ) -> (String, mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -849,13 +877,17 @@ async fn gaggimate_server_with_statuses(
                 let mut request = [0_u8; 1_024];
                 let length = stream.read(&mut request).await.expect("HTTP request read");
                 let request = String::from_utf8_lossy(&request[..length]);
-                if let Some(path) = request.split_whitespace().nth(1) {
-                    let _ = observed.send(path.into());
-                }
-                let (content_type, body) = if request.starts_with("GET /api/history/index.bin") {
-                    ("application/octet-stream", history_index())
-                } else if request.starts_with("GET /api/history/000001.slog") {
-                    ("application/octet-stream", history_shot())
+                let path = request.split_whitespace().nth(1).expect("request path");
+                let _ = observed.send(path.into());
+                let shot_id = path
+                    .strip_prefix("/api/history/")
+                    .and_then(|path| path.strip_suffix(".slog"))
+                    .map(|id| id.parse().expect("numeric shot ID"));
+                let (content_type, body) = if path == "/api/history/index.bin" {
+                    ("application/octet-stream", history_index(shot_count))
+                } else if let Some(id) = shot_id {
+                    assert!((1..=shot_count).contains(&id));
+                    ("application/octet-stream", history_shot(id))
                 } else {
                     ("application/json", b"{}".to_vec())
                 };

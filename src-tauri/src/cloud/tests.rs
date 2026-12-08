@@ -158,6 +158,68 @@ fn client(credentials: Arc<TestCredentials>, url: &str) -> CloudClient {
 }
 
 #[tokio::test]
+async fn waits_for_browser_approval_before_resuming_installation_registration() {
+    let approval_url = format!(
+        "http://127.0.0.1:5173/account/sync/installations#approval={}",
+        "a".repeat(48)
+    );
+    let token = "b".repeat(64);
+    let approval = json!({"approvalUrl": approval_url, "token": token}).to_string();
+    let (api_url, observed) = contract_server(vec![
+        (
+            "POST /v1/sync/installations HTTP/1.1",
+            "409 Conflict",
+            r#"{"details":{"code":"SYNC_INSTALLATION_APPROVAL_REQUIRED"}}"#,
+        ),
+        (
+            "POST /v1/sync/installation-approvals HTTP/1.1",
+            "201 Created",
+            &approval,
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status HTTP/1.1",
+            "200 OK",
+            r#"{"approved":false}"#,
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status HTTP/1.1",
+            "200 OK",
+            r#"{"approved":true}"#,
+        ),
+        ("POST /v1/sync/installations HTTP/1.1", "201 Created", "{}"),
+    ])
+    .await;
+    let credentials = Arc::new(TestCredentials::default());
+    credentials
+        .save_tokens(&OAuthTokens {
+            access_token: "valid-access".into(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+        })
+        .unwrap();
+    let client = client(credentials, &api_url);
+    for _ in 0..2 {
+        assert!(matches!(
+            client.register_installation("install-1").await,
+            Err(CloudError::InstallationApprovalRequired)
+        ));
+        assert_eq!(
+            client.installation_approval_url().await.unwrap().as_str(),
+            approval_url
+        );
+    }
+    client
+        .register_installation("install-1")
+        .await
+        .expect("approved registration");
+    assert!(client.installation_approval_url().await.is_none());
+    let requests = observed.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[0].contains("approvalToken"));
+    assert!(requests[4].contains(&format!(r#""approvalToken":"{token}""#)));
+}
+
+#[tokio::test]
 async fn full_sync_slots_allow_only_two_concurrent_runs() {
     let client = client(Arc::new(TestCredentials::default()), "http://127.0.0.1:1");
     let first = client.full_sync_slot().await;
