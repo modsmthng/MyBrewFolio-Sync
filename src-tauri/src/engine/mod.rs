@@ -177,6 +177,11 @@ pub(super) fn shot_source_key(entry: &IndexEntry) -> String {
     format!("{}:{}", entry.id, entry.timestamp)
 }
 
+fn parse_shot_source_key(key: &str) -> Option<(u32, u32)> {
+    let (id, timestamp) = key.split_once(':')?;
+    Some((id.parse().ok()?, timestamp.parse().ok()?))
+}
+
 pub(super) fn shot_fingerprint(entry: &IndexEntry) -> String {
     format!(
         "{}:{}:{}:{}",
@@ -246,6 +251,20 @@ pub(super) fn profiles_equal(left: &Value, right: &Value) -> bool {
     normalized_profile(left) == normalized_profile(right)
 }
 
+fn saved_profile_hash(profile: &Value) -> String {
+    let mut profile = normalized_profile(profile);
+    if let Some(fields) = profile.as_object_mut() {
+        // The cover is stored and updated through a separate endpoint.
+        fields.remove("image");
+    }
+    hash_value(&profile)
+}
+
+const PROFILE_CONFIRMATION_CHANGED: (&str, &str) = (
+    "PROFILE_CHANGED",
+    "The profile or GaggiMate changed before its machine actions could be confirmed. Review the installation again.",
+);
+
 pub(super) fn requested_profile(payload: &Value) -> ProfileStoreResult<(&Value, &str)> {
     let profile = payload
         .get("profile")
@@ -301,6 +320,7 @@ pub(super) fn profile_store_local_error(error: LocalError) -> (&'static str, Str
         | LocalError::InvalidHistoryIndex
         | LocalError::InvalidShot(_)
         | LocalError::InvalidNotes(_)
+        | LocalError::NotesTargetChanged
         | LocalError::InvalidProfileList
         | LocalError::InvalidProfile(_)
         | LocalError::InvalidProfileUpdate(_)
@@ -390,71 +410,41 @@ pub(super) fn validate_profile_install(
     Ok(already_installed)
 }
 
-pub(super) async fn save_profile_if_needed(
-    local: &GaggiMateClient,
-    request: &ProfileInstallRequest<'_>,
-    already_installed: bool,
-) -> ProfileStoreResult<String> {
-    if request.actions_only || already_installed {
-        return Ok(request.profile_id.to_string());
-    }
-    let image = device_image(request.profile.get("image"))
-        .map_err(|message| ("PROFILE_IMAGE_INVALID", message.to_string()))?;
-    let saved_id = local
-        .save_profile(request.profile)
-        .await
-        .map_err(|error| ("PROFILE_SAVE_FAILED", error.to_string()))?;
-    match local.load_profile(&saved_id).await {
-        Ok(confirmed) if confirmed.get("id").and_then(Value::as_str) == Some(saved_id.as_str()) => {
-            if let Some(image) = image {
-                local
-                    .upload_profile_image(&saved_id, image)
-                    .await
-                    .map_err(|error| ("PROFILE_IMAGE_UPLOAD_FAILED", error.to_string()))?;
-            }
-            Ok(saved_id)
-        }
-        Ok(_) => Err((
-            "SAVE_NOT_CONFIRMED",
-            "The machine did not confirm the installed profile".into(),
-        )),
-        // A save acknowledgement has already changed the machine. Keep the operation leased and
-        // re-check it from the durable Bridge outbox instead of reporting a false install failure.
-        Err(_) => Err(("SAVE_CONFIRMATION_PENDING", saved_id)),
-    }
-}
-
 pub(super) async fn apply_profile_actions(
     local: &GaggiMateClient,
     profile_id: &str,
     favorite: bool,
     selected: bool,
 ) -> (Vec<&'static str>, bool, bool, bool) {
-    let mut action_failures = Vec::new();
     let favorite_result = if favorite {
         Some(local.favorite_profile(profile_id).await)
     } else {
         None
     };
-    let favorite_limit_reached =
-        matches!(favorite_result, Some(Err(LocalError::FavoriteLimitReached)));
-    let favorite_applied = matches!(favorite_result, Some(Ok(())));
-    if favorite && !favorite_applied {
+    let selected_result = if selected {
+        Some(local.select_profile(profile_id).await)
+    } else {
+        None
+    };
+    profile_action_results(favorite_result, selected_result)
+}
+
+fn profile_action_results(
+    favorite: Option<Result<(), LocalError>>,
+    selected: Option<Result<(), LocalError>>,
+) -> (Vec<&'static str>, bool, bool, bool) {
+    let mut action_failures = Vec::new();
+    if matches!(favorite, Some(Err(_))) {
         action_failures.push("favorite");
     }
-    let selected_applied = if selected {
-        local.select_profile(profile_id).await.is_ok()
-    } else {
-        false
-    };
-    if selected && !selected_applied {
+    if matches!(selected, Some(Err(_))) {
         action_failures.push("select");
     }
     (
         action_failures,
-        favorite_applied,
-        selected_applied,
-        favorite_limit_reached,
+        matches!(favorite, Some(Ok(()))),
+        matches!(selected, Some(Ok(()))),
+        matches!(favorite, Some(Err(LocalError::FavoriteLimitReached))),
     )
 }
 
@@ -527,7 +517,45 @@ pub(super) async fn profile_install_operation(
     let collision =
         profile_collision(local, &inventory, request.profile_id, request.profile).await?;
     let already_installed = validate_profile_install(&request, collision)?;
-    let installed_profile_id = save_profile_if_needed(local, &request, already_installed).await?;
+    let installed_profile_id = if already_installed {
+        request.profile_id.to_owned()
+    } else {
+        let image = device_image(request.profile.get("image"))
+            .map_err(|message| ("PROFILE_IMAGE_INVALID", message.to_string()))?;
+        let (id, saved) = local
+            .save_profile(request.profile)
+            .await
+            .map_err(|error| ("PROFILE_SAVE_FAILED", error.to_string()))?;
+        let expected_hash = saved_profile_hash(&saved);
+        let confirmed = match local.load_profile(&id).await {
+            Ok(profile) => profile,
+            // The save was acknowledged. Record what was saved instead of issuing another save.
+            Err(_) => {
+                return Ok(json!({
+                    "profileStoreConfirmationPending": true,
+                    "profileId": id,
+                    "profileHash": expected_hash,
+                    "machineEndpoint": local.endpoint().to_string(),
+                    "image": request.profile.get("image"),
+                    "favorite": request.favorite,
+                    "selected": request.selected,
+                }))
+            }
+        };
+        if saved_profile_hash(&confirmed) != expected_hash {
+            return Err((
+                PROFILE_CONFIRMATION_CHANGED.0,
+                PROFILE_CONFIRMATION_CHANGED.1.into(),
+            ));
+        }
+        if let Some(image) = image {
+            local
+                .upload_profile_image(&id, image)
+                .await
+                .map_err(|error| ("PROFILE_IMAGE_UPLOAD_FAILED", error.to_string()))?;
+        }
+        id
+    };
     let (action_failures, favorite_applied, selected_applied, favorite_limit_reached) =
         apply_profile_actions(
             local,
@@ -583,6 +611,7 @@ impl EngineError {
             Self::Cloud(CloudError::Rejected) => "SYNC_DATA_REJECTED",
             Self::Local(LocalError::InvalidHost) => "GAGGIMATE_HOST_INVALID",
             Self::Local(LocalError::Unreachable) => "GAGGIMATE_UNREACHABLE",
+            Self::Local(LocalError::NotesTargetChanged) => "NOTES_TARGET_CHANGED",
             Self::Local(
                 LocalError::InvalidData
                 | LocalError::FavoriteLimitReached
@@ -622,6 +651,7 @@ pub struct SyncEngine {
     control_lock: Mutex<()>,
     sync_lock: Mutex<()>,
     deferred_brew: Mutex<Option<sync::DeferredBrew>>,
+    profile_store_claim_lock: Mutex<()>,
     profile_store_lock: Mutex<()>,
     schedule_changed: Notify,
 }

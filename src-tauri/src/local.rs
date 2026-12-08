@@ -19,7 +19,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    binary::{parse_index, parse_shot, BinaryError},
+    binary::{parse_index, parse_shot, shot_timestamp, BinaryError, SHOT_IDENTITY_PREFIX},
     model::IndexEntry,
 };
 
@@ -71,6 +71,8 @@ pub enum LocalError {
     InvalidShot(u32),
     #[error("The GaggiMate returned invalid data while reading Notes for shot {0}")]
     InvalidNotes(u32),
+    #[error("Sync could not confirm the original brew on this GaggiMate. The Notes remain saved in MyBrewFolio.")]
+    NotesTargetChanged,
     #[error("The GaggiMate returned invalid data while listing profiles")]
     InvalidProfileList,
     #[error("The GaggiMate returned invalid data while reading profile {0}")]
@@ -311,6 +313,14 @@ impl GaggiMateClient {
         format!("ws://{}/ws", self.authority)
     }
 
+    pub(crate) fn endpoint(&self) -> SocketAddr {
+        self.socket_address
+    }
+
+    pub(crate) fn matches_host(&self, host: &str) -> bool {
+        local_target(host).is_ok_and(|target| target.authority == self.authority)
+    }
+
     fn response_is_local(&self, response: &reqwest::Response) -> bool {
         response
             .url()
@@ -320,14 +330,22 @@ impl GaggiMateClient {
             && response.url().port_or_known_default() == Some(self.port)
     }
 
-    async fn bytes(&self, path: &str) -> Result<Vec<u8>, LocalError> {
+    async fn history_response(&self, path: &str) -> Result<reqwest::Response, LocalError> {
         let response = self
             .http
             .get(self.http_url(path))
             .send()
             .await
             .map_err(|_| LocalError::Unreachable)?;
-        if !response.status().is_success() || !self.response_is_local(&response) {
+        if !self.response_is_local(&response) {
+            return Err(LocalError::Unreachable);
+        }
+        Ok(response)
+    }
+
+    async fn bytes(&self, path: &str) -> Result<Vec<u8>, LocalError> {
+        let response = self.history_response(path).await?;
+        if !response.status().is_success() {
             return Err(LocalError::Unreachable);
         }
         self.report_reachable();
@@ -451,6 +469,47 @@ impl GaggiMateClient {
             .await
             .map_err(|error| error.with_context(LocalError::InvalidShot(id)))?;
         parse_shot(&bytes, id).map_err(|error| shot_parse_error(id, error))
+    }
+
+    pub(crate) async fn verify_notes_target(
+        &self,
+        id: u32,
+        timestamp: u32,
+    ) -> Result<(), LocalError> {
+        let path = format!("/api/history/{id:06}.slog");
+        let mut response = self.history_response(&path).await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(LocalError::NotesTargetChanged);
+        }
+        if !response.status().is_success() {
+            return Err(LocalError::Unreachable);
+        }
+        // Some firmware serves the WebUI fallback for a history file that has been removed.
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html"))
+        {
+            return Err(LocalError::NotesTargetChanged);
+        }
+        let mut prefix = [0; SHOT_IDENTITY_PREFIX];
+        let mut read = 0;
+        while read < prefix.len() {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|_| LocalError::Unreachable)?
+                .ok_or(LocalError::InvalidShot(id))?;
+            let length = chunk.len().min(prefix.len() - read);
+            prefix[read..read + length].copy_from_slice(&chunk[..length]);
+            read += length;
+        }
+        self.report_reachable();
+        match shot_timestamp(&prefix).map_err(|error| shot_parse_error(id, error))? {
+            actual if actual == timestamp => Ok(()),
+            _ => Err(LocalError::NotesTargetChanged),
+        }
     }
 
     pub async fn notes(&self, id: u32) -> Result<Option<Value>, LocalError> {
@@ -711,7 +770,7 @@ impl GaggiMateClient {
         Ok(profile)
     }
 
-    pub async fn save_profile(&self, profile: &Value) -> Result<String, LocalError> {
+    pub async fn save_profile(&self, profile: &Value) -> Result<(String, Value), LocalError> {
         let mut safe = profile
             .as_object()
             .cloned()
@@ -743,7 +802,16 @@ impl GaggiMateClient {
         // IDs are firmware-managed: when the machine assigns a fresh ID, all
         // following load/favorite/select operations must use that ID rather
         // than the Store draft's requested one.
-        Ok(saved_profile_id(&response, &requested_id))
+        let id = saved_profile_id(&response, &requested_id);
+        // The firmware returns the normalized profile it saved, including any
+        // defaults it applied. Older replies may only acknowledge an ID.
+        let mut saved = response
+            .get("profile")
+            .filter(|profile| profile.get("phases").is_some_and(Value::is_array))
+            .cloned()
+            .unwrap_or(Value::Object(safe));
+        saved["id"] = json!(id);
+        Ok((id, saved))
     }
 
     pub(crate) async fn upload_profile_image(

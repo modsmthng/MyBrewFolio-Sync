@@ -16,8 +16,8 @@ use crate::{
 use super::schedule::UnreachableErrorState;
 use super::{
     api_timestamp, batch_result_status, hash_value, is_terminal_batch_status, normalized_notes,
-    notes_are_semantically_empty, parse_time, scan_due, select_sync_batch, shot_fingerprint,
-    shot_read_failure, shot_source_key, should_refresh_notes, suppressed_items,
+    notes_are_semantically_empty, parse_shot_source_key, parse_time, scan_due, select_sync_batch,
+    shot_fingerprint, shot_read_failure, shot_source_key, should_refresh_notes, suppressed_items,
     two_way_notes_active, EngineError, NotesWriteOutcome, SyncEngine, MAX_SYNC_BATCH_ITEMS,
     NOTES_WRITE_ATTEMPTS, NOTES_WRITE_RETRY_DELAYS, TWO_WAY_NOTES_PROTOCOL_ANNOUNCED_SETTING,
     TWO_WAY_NOTES_PROTOCOL_VERSION,
@@ -429,20 +429,22 @@ impl SyncEngine {
     pub(super) async fn write_and_verify_notes(
         &self,
         local: &GaggiMateClient,
-        machine_id: u32,
+        (shot_id, timestamp): (u32, u32),
         base_hash: &str,
         desired: &Value,
     ) -> Result<NotesWriteOutcome, LocalError> {
         let desired = normalized_notes(desired.clone());
         let desired_hash = hash_value(&desired);
         for attempt in 0..NOTES_WRITE_ATTEMPTS {
-            local.write_notes(machine_id, &desired).await?;
+            local.verify_notes_target(shot_id, timestamp).await?;
+            local.write_notes(shot_id, &desired).await?;
             let actual = normalized_notes(
                 local
-                    .notes(machine_id)
+                    .notes(shot_id)
                     .await?
                     .unwrap_or_else(|| serde_json::json!({})),
             );
+            local.verify_notes_target(shot_id, timestamp).await?;
             let actual_hash = hash_value(&actual);
             if actual_hash == desired_hash {
                 return Ok(NotesWriteOutcome::Applied(actual));
@@ -497,11 +499,6 @@ impl SyncEngine {
                 .or_else(|| operation.get("source_key"))
                 .and_then(Value::as_str)
                 .ok_or(CloudError::Rejected)?;
-            let machine_id = source_key
-                .split(':')
-                .next()
-                .and_then(|value| value.parse::<u32>().ok())
-                .ok_or(CloudError::Rejected)?;
             let base_hash = operation
                 .get("baseSourceHash")
                 .or_else(|| operation.get("base_source_hash"))
@@ -514,23 +511,25 @@ impl SyncEngine {
                 .ok_or(CloudError::Rejected)?;
             let desired = normalized_notes(desired);
             let desired_hash = hash_value(&desired);
-            let current = match local.notes(machine_id).await {
+            let target = parse_shot_source_key(source_key);
+            let current = match async {
+                let (shot_id, timestamp) = target.ok_or(LocalError::NotesTargetChanged)?;
+                let notes = local.notes(shot_id).await?;
+                local.verify_notes_target(shot_id, timestamp).await?;
+                Ok(notes)
+            }
+            .await
+            {
                 Ok(notes) => normalized_notes(notes.unwrap_or_else(|| serde_json::json!({}))),
                 Err(error) => {
-                    let reason = error.to_string();
-                    self.store
-                        .record_failure(None, "notes", source_key, "write", &reason)?;
-                    self.cloud
-                        .complete_outbound_note(
-                            device_id,
-                            operation_id,
-                            serde_json::json!({
-                                "leaseToken": lease_token,
-                                "status": "failed",
-                                "error": error.to_string(),
-                            }),
-                        )
-                        .await?;
+                    self.fail_outbound_note(
+                        device_id,
+                        operation_id,
+                        lease_token,
+                        source_key,
+                        &error,
+                    )
+                    .await?;
                     continue;
                 }
             };
@@ -572,7 +571,12 @@ impl SyncEngine {
                 continue;
             }
             match self
-                .write_and_verify_notes(local, machine_id, base_hash, &desired)
+                .write_and_verify_notes(
+                    local,
+                    target.ok_or(CloudError::Rejected)?,
+                    base_hash,
+                    &desired,
+                )
                 .await
             {
                 Ok(NotesWriteOutcome::Applied(actual)) => {
@@ -623,23 +627,39 @@ impl SyncEngine {
                         .await?;
                 }
                 Err(error) => {
-                    let reason = error.to_string();
-                    self.store
-                        .record_failure(None, "notes", source_key, "write", &reason)?;
-                    self.cloud
-                        .complete_outbound_note(
-                            device_id,
-                            operation_id,
-                            serde_json::json!({
-                                "leaseToken": lease_token,
-                                "status": "failed",
-                                "error": error.to_string(),
-                            }),
-                        )
-                        .await?;
+                    self.fail_outbound_note(
+                        device_id,
+                        operation_id,
+                        lease_token,
+                        source_key,
+                        &error,
+                    )
+                    .await?;
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn fail_outbound_note(
+        &self,
+        device_id: &str,
+        operation_id: &str,
+        lease_token: &str,
+        source_key: &str,
+        error: &LocalError,
+    ) -> Result<(), EngineError> {
+        let reason = error.to_string();
+        self.store
+            .record_failure(None, "notes", source_key, "write", &reason)?;
+        let mut result =
+            serde_json::json!({"leaseToken": lease_token, "status": "failed", "error": reason});
+        if matches!(error, LocalError::NotesTargetChanged) {
+            result["errorCode"] = serde_json::json!("NOTES_TARGET_CHANGED");
+        }
+        self.cloud
+            .complete_outbound_note(device_id, operation_id, result)
+            .await?;
         Ok(())
     }
 
@@ -815,7 +835,13 @@ impl SyncEngine {
             }
             {
                 let _machine_guard = self.profile_store_lock.lock().await;
-                self.process_outbound_notes(&local, &device_id).await?;
+                let configured_host = self
+                    .store
+                    .setting("machine_host")?
+                    .unwrap_or_else(|| "gaggimate.local".into());
+                if local.matches_host(&configured_host) {
+                    self.process_outbound_notes(&local, &device_id).await?;
+                }
             }
             let synchronized_at = api_timestamp(Utc::now());
             let warning_code =

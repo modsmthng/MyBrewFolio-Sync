@@ -295,7 +295,7 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'MyBrewFolio Sync __VERSION__'
-          releaseBody: 'Fixes desktop OAuth callback handling and installation recovery after revocation. Bounds local machine responses and WebSocket requests.'
+          releaseBody: 'Hardens deferred Profile Store installs with confirmation of saved profile contents and renewable operation leases. Verifies that Notes writes still target the original GaggiMate brew.'
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false

@@ -331,8 +331,10 @@ fn parse_samples(layout: SampleLayout<'_>, sample_count: usize) -> Result<Vec<Va
     Ok(samples)
 }
 
-pub fn parse_shot(bytes: &[u8], id: u32) -> Result<Value, BinaryError> {
-    if bytes.len() < 28 || u32_le(bytes, 0)? != SHOT_MAGIC {
+pub(crate) const SHOT_IDENTITY_PREFIX: usize = 28;
+
+fn shot_header(bytes: &[u8]) -> Result<(u8, usize, usize), BinaryError> {
+    if bytes.len() < SHOT_IDENTITY_PREFIX || u32_le(bytes, 0)? != SHOT_MAGIC {
         return Err(BinaryError::Unsupported);
     }
     let version = bytes[4];
@@ -342,7 +344,20 @@ pub fn parse_shot(bytes: &[u8], id: u32) -> Result<Value, BinaryError> {
     let sample_size = bytes[5] as usize;
     let header_size = u16_le(bytes, 6)? as usize;
     let expected_header = if version <= 4 { 128 } else { 512 };
-    if header_size != expected_header || bytes.len() < header_size || sample_size == 0 {
+    if header_size != expected_header || sample_size == 0 {
+        return Err(BinaryError::Unsupported);
+    }
+    Ok((version, sample_size, header_size))
+}
+
+pub(crate) fn shot_timestamp(bytes: &[u8]) -> Result<u32, BinaryError> {
+    shot_header(bytes)?;
+    u32_le(bytes, 24)
+}
+
+pub fn parse_shot(bytes: &[u8], id: u32) -> Result<Value, BinaryError> {
+    let (version, sample_size, header_size) = shot_header(bytes)?;
+    if bytes.len() < header_size {
         return Err(BinaryError::Unsupported);
     }
     let sample_interval = u16_le(bytes, 8)? as u32;

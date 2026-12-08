@@ -714,13 +714,64 @@ impl CloudClient {
         operation_id: &str,
         result: Value,
     ) -> Result<Value, CloudError> {
-        self.device_json(
-            reqwest::Method::POST,
-            &format!("/v1/sync/profile-store/operations/{operation_id}/complete"),
-            device_id,
-            result,
-        )
-        .await
+        let response = self
+            .profile_store_response(device_id, operation_id, "complete", result)
+            .await?;
+        if response.status() == StatusCode::CONFLICT {
+            let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+            let replaced = body.pointer("/details/code").and_then(Value::as_str)
+                == Some("PROFILE_STORE_LEASE_REPLACED");
+            return Ok(json!({"leaseReplaced": replaced}));
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(json!({"discarded": true}));
+        }
+        if !response.status().is_success() {
+            return Err(CloudError::Rejected);
+        }
+        response.json().await.map_err(|_| CloudError::Rejected)
+    }
+
+    pub(crate) async fn renew_profile_store_installation(
+        &self,
+        device_id: &str,
+        operation_id: &str,
+        lease_token: &str,
+    ) -> Result<bool, CloudError> {
+        let response = self
+            .profile_store_response(
+                device_id,
+                operation_id,
+                "renew",
+                json!({"leaseToken": lease_token}),
+            )
+            .await?;
+        match response.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Ok(false),
+            status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+                Err(CloudError::Unreachable)
+            }
+            _ => Err(CloudError::Rejected),
+        }
+    }
+
+    async fn profile_store_response(
+        &self,
+        device_id: &str,
+        operation_id: &str,
+        action: &str,
+        body: Value,
+    ) -> Result<Response, CloudError> {
+        let request = self
+            .authorized(
+                reqwest::Method::POST,
+                &format!("/v1/sync/profile-store/operations/{operation_id}/{action}"),
+            )
+            .await?
+            .header("X-MyBrewFolio-Sync-Device", device_id)
+            .json(&body);
+        self.send_authorized(request).await
     }
 
     pub async fn control_request(

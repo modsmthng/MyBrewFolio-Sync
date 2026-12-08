@@ -85,6 +85,7 @@ impl SyncEngine {
             control_lock: Mutex::new(()),
             sync_lock: Mutex::new(()),
             deferred_brew: Mutex::new(None),
+            profile_store_claim_lock: Mutex::new(()),
             profile_store_lock: Mutex::new(()),
             schedule_changed: tokio::sync::Notify::new(),
         })
@@ -205,6 +206,7 @@ impl SyncEngine {
 
     pub async fn set_host(&self, host: &str) -> Result<(), EngineError> {
         let host = normalize_host(host)?;
+        let _machine = self.profile_store_lock.lock().await;
         self.store.set_setting("machine_host", &host)?;
         self.status.write().await.machine_host = host;
         Ok(())

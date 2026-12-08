@@ -7,9 +7,11 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::local::LocalError;
+
 use super::{
-    hash_value, normalized_notes, shot_source_key, CloudError, EngineError, NotesWriteOutcome,
-    SyncEngine,
+    hash_value, normalized_notes, parse_shot_source_key, shot_source_key, CloudError, EngineError,
+    NotesWriteOutcome, SyncEngine,
 };
 
 impl SyncEngine {
@@ -328,11 +330,8 @@ impl SyncEngine {
                 )
                 .await?;
             let key = item["source_key"].as_str().ok_or(CloudError::Rejected)?;
-            let shot_id = key
-                .split(':')
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or(CloudError::Rejected)?;
+            let target = parse_shot_source_key(key).ok_or(CloudError::Rejected)?;
+            let (shot_id, _) = target;
             let before_notes = local.notes(shot_id).await?.unwrap_or_else(|| json!({}));
             let before = hash_value(&before_notes);
             if payload["expectedHashes"][key].as_str() != Some(&before) {
@@ -344,17 +343,19 @@ impl SyncEngine {
             match self
                 .write_and_verify_notes(
                     &local,
-                    shot_id,
+                    target,
                     &hash_value(&normalized_notes(before_notes)),
                     &item["notes_data"],
                 )
-                .await?
+                .await
             {
-                NotesWriteOutcome::Applied(_) => {}
-                NotesWriteOutcome::Conflict(_) | NotesWriteOutcome::Unverified => {
+                Ok(NotesWriteOutcome::Applied(_)) => {}
+                Ok(NotesWriteOutcome::Conflict(_) | NotesWriteOutcome::Unverified)
+                | Err(LocalError::NotesTargetChanged) => {
                     skipped += 1;
                     continue;
                 }
+                Err(error) => return Err(error.into()),
             }
             // Confirm the snapshot hash, including legacy backups whose empty Notes
             // have a default-shaped object. The API normalizes the restored mapping.

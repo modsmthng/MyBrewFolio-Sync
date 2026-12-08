@@ -5,10 +5,18 @@ use crate::{
 };
 
 use super::{
-    apply_profile_actions, profile_favorite_count, profile_fetch_operation,
+    profile_action_results, profile_favorite_count, profile_fetch_operation,
     profile_install_operation, profile_install_preview_operation, profile_inventory_operation,
-    profile_store_issue_source_key, profile_store_public_error_message, EngineError, SyncEngine,
+    profile_store_issue_source_key, profile_store_public_error_message, saved_profile_hash,
+    EngineError, SyncEngine, PROFILE_CONFIRMATION_CHANGED,
 };
+
+enum ProfileConfirmationStep {
+    Verify,
+    Cover(Vec<u8>),
+    Favorite,
+    Select,
+}
 
 impl SyncEngine {
     pub(super) async fn execute_profile_store_operation(
@@ -36,7 +44,7 @@ impl SyncEngine {
     ) -> Result<(), EngineError> {
         for completion in self.store.bridge_completions(8)? {
             let Some(payload) = self
-                .profile_store_completion_payload(local, &completion)
+                .profile_store_completion_payload(local, device_id, &completion)
                 .await?
             else {
                 continue;
@@ -46,6 +54,7 @@ impl SyncEngine {
                 .complete_profile_store_operation(device_id, &completion.operation_id, payload)
                 .await
             {
+                Ok(result) if result["leaseReplaced"] == true => continue,
                 Ok(_) => self
                     .store
                     .remove_bridge_completion(&completion.operation_id)?,
@@ -59,6 +68,7 @@ impl SyncEngine {
     pub(super) async fn profile_store_completion_payload(
         &self,
         local: &GaggiMateClient,
+        device_id: &str,
         completion: &BridgeCompletion,
     ) -> Result<Option<Value>, EngineError> {
         if !completion
@@ -69,86 +79,116 @@ impl SyncEngine {
         {
             return Ok(Some(completion.payload.clone()));
         }
-        let Some(profile_id) = completion
-            .payload
-            .get("profileId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
+        let pending = &completion.payload;
+        let save_result = |payload: Value| {
+            self.store.queue_bridge_completion(
+                &completion.operation_id,
+                &completion.lease_token,
+                &payload,
+            )?;
+            Ok(Some(payload))
+        };
+        let failure = || save_result(failed_profile_confirmation(&completion.lease_token));
+        let Some(profile_id) = pending["profileId"].as_str().filter(|id| !id.is_empty()) else {
+            return failure();
+        };
+        let configured_host = self
+            .store
+            .setting("machine_host")?
+            .unwrap_or_else(|| "gaggimate.local".into());
+        if pending["deviceId"].as_str() != Some(device_id)
+            || pending["machineEndpoint"]
+                .as_str()
+                .and_then(|endpoint| endpoint.parse().ok())
+                != Some(local.endpoint())
+            || !local.matches_host(&configured_host)
+            || pending["profileHash"].as_str().is_none()
+        {
+            return failure();
+        }
+        let image_failed = |message: &str| {
             self.store
-                .remove_bridge_completion(&completion.operation_id)?;
-            return Ok(None);
-        };
-        let confirmed = match local.load_profile(profile_id).await {
-            Ok(value) => value,
-            // This is deliberately not terminal. The save was acknowledged already, so a slow or
-            // briefly unreachable machine must remain "confirming".
-            Err(_) => return Ok(None),
-        };
-        let image_result = if confirmed.get("id").and_then(Value::as_str) == Some(profile_id) {
-            match device_image(completion.payload.get("image")) {
-                Ok(Some(image)) => local
-                    .upload_profile_image(profile_id, image)
-                    .await
-                    .map_err(|error| error.to_string()),
-                Ok(None) => Ok(()),
-                Err(message) => Err(message.to_string()),
-            }
-        } else {
-            Ok(())
-        };
-        let completed = if let Err(message) = image_result {
-            self.store
-                .record_failure(None, "profile", profile_id, "store", &message)?;
-            json!({
+                .record_failure(None, "profile", profile_id, "store", message)?;
+            save_result(json!({
                 "leaseToken": completion.lease_token,
                 "status": "failed",
                 "errorCode": "PROFILE_IMAGE_UPLOAD_FAILED",
-                "errorMessage": profile_store_public_error_message("PROFILE_IMAGE_UPLOAD_FAILED", &message),
-            })
-        } else if confirmed.get("id").and_then(Value::as_str) == Some(profile_id) {
-            let favorite = completion
-                .payload
-                .get("favorite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let selected = completion
-                .payload
-                .get("selected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let (action_failures, favorite_applied, selected_applied, favorite_limit_reached) =
-                apply_profile_actions(local, profile_id, favorite, selected).await;
-            let favorite_count =
-                profile_favorite_count(&local.profile_inventory().await.unwrap_or_default());
-            json!({
-                "leaseToken": completion.lease_token,
-                "status": "completed",
-                "result": {
-                    "installed": true,
-                    "alreadyInstalled": false,
-                    "profileId": profile_id,
-                    "favoriteApplied": favorite_applied,
-                    "favoriteLimitReached": favorite_limit_reached,
-                    "selectedApplied": selected_applied,
-                    "favoriteCount": favorite_count,
-                    "actionFailures": action_failures,
-                },
-            })
-        } else {
-            json!({
-                "leaseToken": completion.lease_token,
-                "status": "failed",
-                "errorCode": "SAVE_NOT_CONFIRMED",
-                "errorMessage": "The machine did not confirm the installed profile",
-            })
+                "errorMessage": profile_store_public_error_message("PROFILE_IMAGE_UPLOAD_FAILED", message),
+            }))
         };
-        self.store.queue_bridge_completion(
-            &completion.operation_id,
-            &completion.lease_token,
-            &completed,
-        )?;
-        Ok(Some(completed))
+        let mut steps = Vec::new();
+        match device_image(pending.get("image").filter(|image| !image.is_null())) {
+            Ok(Some(image)) => steps.push(ProfileConfirmationStep::Cover(image)),
+            Ok(None) => {}
+            Err(error) => return image_failed(error),
+        }
+        if pending["favorite"] == true {
+            steps.push(ProfileConfirmationStep::Favorite);
+        }
+        if pending["selected"] == true {
+            steps.push(ProfileConfirmationStep::Select);
+        }
+        if steps.is_empty() {
+            steps.push(ProfileConfirmationStep::Verify);
+        }
+        let mut favorite = None;
+        let mut selected = None;
+        for step in steps {
+            let confirmed = match local.load_profile(profile_id).await {
+                Ok(value) => value,
+                // The save was acknowledged. A temporarily unavailable machine stays pending.
+                Err(_) => return Ok(None),
+            };
+            if pending["profileHash"].as_str() != Some(saved_profile_hash(&confirmed).as_str()) {
+                return failure();
+            }
+            match self
+                .cloud
+                .renew_profile_store_installation(
+                    device_id,
+                    &completion.operation_id,
+                    &completion.lease_token,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return failure(),
+                Err(CloudError::Unreachable) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+            match step {
+                ProfileConfirmationStep::Verify => {}
+                ProfileConfirmationStep::Cover(image) => {
+                    if let Err(error) = local.upload_profile_image(profile_id, image).await {
+                        return image_failed(&error.to_string());
+                    }
+                }
+                ProfileConfirmationStep::Favorite => {
+                    favorite = Some(local.favorite_profile(profile_id).await)
+                }
+                ProfileConfirmationStep::Select => {
+                    selected = Some(local.select_profile(profile_id).await)
+                }
+            }
+        }
+        let (action_failures, favorite_applied, selected_applied, favorite_limit_reached) =
+            profile_action_results(favorite, selected);
+        let favorite_count =
+            profile_favorite_count(&local.profile_inventory().await.unwrap_or_default());
+        save_result(json!({
+            "leaseToken": completion.lease_token,
+            "status": "completed",
+            "result": {
+                "installed": true,
+                "alreadyInstalled": false,
+                "profileId": profile_id,
+                "favoriteApplied": favorite_applied,
+                "favoriteLimitReached": favorite_limit_reached,
+                "selectedApplied": selected_applied,
+                "favoriteCount": favorite_count,
+                "actionFailures": action_failures,
+            },
+        }))
     }
 
     pub(super) async fn process_profile_store_operations(
@@ -157,6 +197,15 @@ impl SyncEngine {
         device_id: &str,
         wait_seconds: u8,
     ) -> Result<(), EngineError> {
+        // A foreground sync can keep importing while the dedicated worker long polls.
+        let _claim = if wait_seconds == 0 {
+            let Ok(claim) = self.profile_store_claim_lock.try_lock() else {
+                return Ok(());
+            };
+            claim
+        } else {
+            self.profile_store_claim_lock.lock().await
+        };
         {
             let _guard = self.profile_store_lock.lock().await;
             self.flush_profile_store_completions(local, device_id)
@@ -175,8 +224,13 @@ impl SyncEngine {
             return Ok(());
         }
         let _guard = self.profile_store_lock.lock().await;
-        self.flush_profile_store_completions(local, device_id)
-            .await?;
+        let configured_host = self
+            .store
+            .setting("machine_host")?
+            .unwrap_or_else(|| "gaggimate.local".into());
+        if !local.matches_host(&configured_host) {
+            return Ok(());
+        }
         for operation in &operations {
             let Some(operation_id) = operation.get("id").and_then(Value::as_str) else {
                 continue;
@@ -187,6 +241,18 @@ impl SyncEngine {
             let Some(lease_token) = operation.get("leaseToken").and_then(Value::as_str) else {
                 continue;
             };
+            if let Some(pending) = self.store.bridge_completion(operation_id)? {
+                // Re-claiming an operation resumes its saved action or acknowledgement.
+                let mut payload = pending.payload;
+                if payload.is_object() {
+                    payload["leaseToken"] = json!(lease_token);
+                } else {
+                    payload = failed_profile_confirmation(lease_token);
+                }
+                self.store
+                    .queue_bridge_completion(operation_id, lease_token, &payload)?;
+                continue;
+            }
             let payload = operation
                 .get("payload")
                 .cloned()
@@ -195,6 +261,10 @@ impl SyncEngine {
                 .execute_profile_store_operation(local, operation_type, &payload)
                 .await
             {
+                Ok(mut pending) if pending["profileStoreConfirmationPending"] == true => {
+                    pending["deviceId"] = json!(device_id);
+                    pending
+                }
                 Ok(result) => json!({
                     "leaseToken": lease_token,
                     "status": "completed",
@@ -228,30 +298,11 @@ impl SyncEngine {
                     })
                 }
             };
-            let completion = if completion.get("errorCode").and_then(Value::as_str)
-                == Some("SAVE_CONFIRMATION_PENDING")
-            {
-                let mut pending = json!({
-                    "profileStoreConfirmationPending": true,
-                    "profileId": completion.get("errorMessage").and_then(Value::as_str).unwrap_or_default(),
-                    "favorite": payload.get("favorite").and_then(Value::as_bool).unwrap_or(false),
-                    "selected": payload.get("selected").and_then(Value::as_bool).unwrap_or(false),
-                });
-                if let Some(image) = payload
-                    .get("profile")
-                    .and_then(|profile| profile.get("image"))
-                {
-                    pending["image"] = image.clone();
-                }
-                pending
-            } else {
-                completion
-            };
             self.store
                 .queue_bridge_completion(operation_id, lease_token, &completion)?;
-            self.flush_profile_store_completions(local, device_id)
-                .await?;
         }
+        self.flush_profile_store_completions(local, device_id)
+            .await?;
         Ok(())
     }
 
@@ -268,4 +319,13 @@ impl SyncEngine {
         self.process_profile_store_operations(&local, &device_id, 25)
             .await
     }
+}
+
+fn failed_profile_confirmation(lease_token: &str) -> Value {
+    json!({
+        "leaseToken": lease_token,
+        "status": "failed",
+        "errorCode": PROFILE_CONFIRMATION_CHANGED.0,
+        "errorMessage": PROFILE_CONFIRMATION_CHANGED.1,
+    })
 }

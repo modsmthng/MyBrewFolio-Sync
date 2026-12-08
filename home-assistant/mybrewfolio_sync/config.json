@@ -1,6 +1,6 @@
 {
   "name": "MyBrewFolio Sync",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "slug": "mybrewfolio_sync",
   "description": "Synchronize GaggiMate brews, profiles and Notes with your private MyBrewFolio library",
   "url": "https://github.com/modsmthng/MyBrewFolio-Sync",

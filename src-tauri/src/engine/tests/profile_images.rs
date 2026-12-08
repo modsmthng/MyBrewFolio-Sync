@@ -270,19 +270,23 @@ async fn invalid_image_fails_before_saving_and_upload_errors_are_explicit() {
 async fn resumed_confirmation_uploads_the_frozen_image_without_saving_the_profile_again() {
     let (local, state) = machine(None, 200, true).await;
     let payload = payload();
-    let pending = profile_install_operation(&local, &payload)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        pending,
-        ("SAVE_CONFIRMATION_PENDING", "machine-assigned".into())
-    );
+    let mut pending = profile_install_operation(&local, &payload).await.unwrap();
+    assert_eq!(pending["profileStoreConfirmationPending"], true);
+    assert_eq!(pending["profileId"], "machine-assigned");
+    pending["deviceId"] = json!("device-1");
     assert!(state.lock().unwrap().uploads.is_empty());
-    let (engine, _directory) = super::test_engine();
+    let (mut engine, _directory) = super::test_engine();
+    let api = super::cloud_server_with_statuses(vec![("204 No Content", "")]).await;
+    super::configure_test_cloud(&mut engine, &api);
+    super::connect_test_engine(&engine);
+    engine
+        .set_host(&local.endpoint().to_string())
+        .await
+        .unwrap();
     let completion = BridgeCompletion {
         operation_id: "image-install".into(),
         lease_token: "image-lease".into(),
-        payload: json!({"profileStoreConfirmationPending": true, "profileId": pending.1, "image": payload["profile"]["image"]}),
+        payload: pending,
     };
     engine
         .store
@@ -293,7 +297,7 @@ async fn resumed_confirmation_uploads_the_frozen_image_without_saving_the_profil
         )
         .unwrap();
     let result = engine
-        .profile_store_completion_payload(&local, &completion)
+        .profile_store_completion_payload(&local, "device-1", &completion)
         .await
         .unwrap()
         .unwrap();
@@ -301,7 +305,7 @@ async fn resumed_confirmation_uploads_the_frozen_image_without_saving_the_profil
     let saved = engine.store.bridge_completions(1).unwrap().remove(0);
     assert_eq!(
         engine
-            .profile_store_completion_payload(&local, &saved)
+            .profile_store_completion_payload(&local, "device-1", &saved)
             .await
             .unwrap()
             .unwrap(),
@@ -309,6 +313,116 @@ async fn resumed_confirmation_uploads_the_frozen_image_without_saving_the_profil
     );
     assert_eq!(state.lock().unwrap().saves, 1);
     assert_eq!(state.lock().unwrap().uploads.len(), 1);
+}
+
+#[tokio::test]
+async fn deferred_install_checks_content_and_the_cloud_lease_before_writing() {
+    for changed in [true, false] {
+        let (local, state) = machine(None, 200, true).await;
+        let mut request = payload();
+        request["favorite"] = json!(true);
+        request["selected"] = json!(true);
+        let mut pending = profile_install_operation(&local, &request).await.unwrap();
+        pending["deviceId"] = json!("device-1");
+        if changed {
+            state.lock().unwrap().profile.as_mut().unwrap()["label"] = json!("Edited on GaggiMate");
+        }
+        let (mut engine, _directory) = super::test_engine();
+        let api = super::cloud_server_with_statuses(vec![("409 Conflict", "{}")]).await;
+        super::configure_test_cloud(&mut engine, &api);
+        super::connect_test_engine(&engine);
+        engine
+            .set_host(&local.endpoint().to_string())
+            .await
+            .unwrap();
+        let completion = BridgeCompletion {
+            operation_id: "image-install".into(),
+            lease_token: "image-lease".into(),
+            payload: pending,
+        };
+
+        let result = engine
+            .profile_store_completion_payload(&local, "device-1", &completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["errorCode"], "PROFILE_CHANGED");
+        let state = state.lock().unwrap();
+        assert!(state.uploads.is_empty());
+        assert_eq!(state.actions, 0);
+        assert_eq!(state.saves, 1);
+    }
+}
+
+#[tokio::test]
+async fn deferred_install_renews_again_before_favorite_and_selection() {
+    let (local, state) = machine(None, 200, true).await;
+    let mut request = payload();
+    request["favorite"] = json!(true);
+    request["selected"] = json!(true);
+    let mut pending = profile_install_operation(&local, &request).await.unwrap();
+    pending["deviceId"] = json!("device-1");
+    let (mut engine, _directory) = super::test_engine();
+    let api =
+        super::cloud_server_with_statuses(vec![("204 No Content", ""), ("409 Conflict", "{}")])
+            .await;
+    super::configure_test_cloud(&mut engine, &api);
+    super::connect_test_engine(&engine);
+    engine
+        .set_host(&local.endpoint().to_string())
+        .await
+        .unwrap();
+    let completion = BridgeCompletion {
+        operation_id: "image-install".into(),
+        lease_token: "image-lease".into(),
+        payload: pending,
+    };
+    let result = engine
+        .profile_store_completion_payload(&local, "device-1", &completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["status"], "failed");
+    let state = state.lock().unwrap();
+    assert_eq!(state.uploads.len(), 1);
+    assert_eq!(state.actions, 0);
+    assert_eq!(state.saves, 1);
+}
+
+#[tokio::test]
+async fn renewing_a_reclaimed_profile_confirmation_does_not_save_again() {
+    let (local, state) = machine(None, 200, true).await;
+    let mut pending = profile_install_operation(&local, &payload()).await.unwrap();
+    pending["deviceId"] = json!("device-1");
+    state.lock().unwrap().fail_next_load = true;
+    let (mut engine, _directory) = super::test_engine();
+    let api = super::cloud_server_with_statuses(vec![
+        ("200 OK", r#"{"operations":[{"id":"image-install","type":"profile_install","leaseToken":"renewed-lease"}]}"#),
+        ("204 No Content", ""),
+        ("200 OK", "{}"),
+    ]).await;
+    super::configure_test_cloud(&mut engine, &api);
+    super::connect_test_engine(&engine);
+    engine
+        .set_host(&local.endpoint().to_string())
+        .await
+        .unwrap();
+    engine
+        .store
+        .queue_bridge_completion("image-install", "original-lease", &pending)
+        .unwrap();
+    engine
+        .process_profile_store_operations(&local, "device-1", 0)
+        .await
+        .unwrap();
+    assert!(engine
+        .store
+        .bridge_completion("image-install")
+        .unwrap()
+        .is_none());
+    let state = state.lock().unwrap();
+    assert_eq!(state.saves, 1);
+    assert_eq!(state.uploads.len(), 1);
 }
 
 #[tokio::test]

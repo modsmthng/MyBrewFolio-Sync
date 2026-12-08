@@ -361,6 +361,29 @@ impl AppStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn bridge_completion(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<BridgeCompletion>, StoreError> {
+        self.connection
+            .lock()
+            .map_err(|_| StoreError::InvalidCredentials)?
+            .query_row(
+                "select lease_token, payload from bridge_completions where operation_id = ?1",
+                [operation_id],
+                |row| {
+                    let payload: String = row.get(1)?;
+                    Ok(BridgeCompletion {
+                        operation_id: operation_id.to_owned(),
+                        lease_token: row.get(0)?,
+                        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn remove_bridge_completion(&self, operation_id: &str) -> Result<(), StoreError> {
         self.connection
             .lock()

@@ -36,6 +36,7 @@ struct NotesFixtureState {
     stale_reads_remaining: usize,
     ignore_writes: bool,
     external_change_after_first_write: Option<Value>,
+    history_file_missing: bool,
     writes: usize,
 }
 
@@ -55,12 +56,31 @@ async fn notes_write_server(
         stale_reads_remaining: stale_reads,
         ignore_writes,
         external_change_after_first_write,
+        history_file_missing: false,
         writes: 0,
     }));
     let server_state = state.clone();
     tokio::spawn(async move {
         for _ in 0..16 {
-            let (stream, _) = listener.accept().await.expect("GaggiMate Notes request");
+            let (mut stream, _) = listener.accept().await.expect("GaggiMate Notes request");
+            let mut prefix = [0; 64];
+            let size = stream.peek(&mut prefix).await.unwrap();
+            if prefix[..size].starts_with(b"GET /api/history/000001.slog ") {
+                let mut request = [0; 1024];
+                stream.read(&mut request).await.unwrap();
+                if server_state.lock().unwrap().history_file_missing {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello Web UI!").await.unwrap();
+                    continue;
+                }
+                let shot = history_shot(1);
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    shot.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&shot).await.unwrap();
+                continue;
+            }
             let mut socket = accept_async(stream)
                 .await
                 .expect("GaggiMate Notes WebSocket");
@@ -283,7 +303,7 @@ async fn retries_gaggimate_notes_writes_until_the_target_is_verified() {
     let local = GaggiMateClient::new(&host).expect("local client");
 
     let result = engine
-        .write_and_verify_notes(&local, 1, &hash_value(&base), &desired)
+        .write_and_verify_notes(&local, (1, 1_735_689_600), &hash_value(&base), &desired)
         .await
         .expect("write verification succeeds");
 
@@ -301,7 +321,12 @@ async fn verifies_restoring_empty_notes_against_firmware_defaults() {
     let (host, _state) = notes_write_server(defaults, 0, true, None).await;
     let local = GaggiMateClient::new(&host).unwrap();
     let result = engine
-        .write_and_verify_notes(&local, 1, &hash_value(&json!({})), &json!({}))
+        .write_and_verify_notes(
+            &local,
+            (1, 1_735_689_600),
+            &hash_value(&json!({})),
+            &json!({}),
+        )
         .await
         .unwrap();
     assert!(matches!(result, NotesWriteOutcome::Applied(actual) if actual == json!({})));
@@ -316,7 +341,7 @@ async fn reports_an_unverified_gaggimate_notes_write_without_false_success() {
     let local = GaggiMateClient::new(&host).expect("local client");
 
     let result = engine
-        .write_and_verify_notes(&local, 1, &hash_value(&base), &desired)
+        .write_and_verify_notes(&local, (1, 1_735_689_600), &hash_value(&base), &desired)
         .await
         .expect("unverified write is a handled outcome");
 
@@ -337,7 +362,7 @@ async fn stops_retrying_when_notes_change_externally_during_verification() {
     let local = GaggiMateClient::new(&host).expect("local client");
 
     let result = engine
-        .write_and_verify_notes(&local, 1, &hash_value(&base), &desired)
+        .write_and_verify_notes(&local, (1, 1_735_689_600), &hash_value(&base), &desired)
         .await
         .expect("external edit is a handled outcome");
 
@@ -346,6 +371,42 @@ async fn stops_retrying_when_notes_change_externally_during_verification() {
         _ => panic!("the external edit must become a conflict"),
     }
     assert_eq!(state.lock().expect("Notes state").writes, 1);
+}
+
+#[tokio::test]
+async fn pauses_outbound_notes_when_the_machine_shot_has_a_different_timestamp() {
+    let (mut engine, _directory) = test_engine();
+    let api_url = cloud_server(vec![
+        &json!({"operations":[{"id":"paused-note","leaseToken":"lease-1","sourceKey":"1:1735689599",
+            "baseSourceHash":hash_value(&json!({})), "desiredNotes":{"notes":"saved in MyBrewFolio"}}]}).to_string(),
+        "{}",
+    ]).await;
+    configure_test_cloud(&mut engine, &api_url);
+    connect_test_engine(&engine);
+    let (host, state) = notes_write_server(json!({}), 0, false, None).await;
+    let local = GaggiMateClient::new(&host).unwrap();
+
+    engine
+        .process_outbound_notes(&local, "device-1")
+        .await
+        .unwrap();
+
+    assert_eq!(state.lock().unwrap().writes, 0);
+    assert_eq!(
+        engine.store.failures().unwrap()[0].reason,
+        LocalError::NotesTargetChanged.to_string()
+    );
+}
+
+#[tokio::test]
+async fn treats_the_firmware_web_ui_fallback_as_an_unavailable_notes_target() {
+    let (host, state) = notes_write_server(json!({}), 0, false, None).await;
+    state.lock().unwrap().history_file_missing = true;
+    let local = GaggiMateClient::new(&host).unwrap();
+    assert!(matches!(
+        local.verify_notes_target(1, 1_735_689_600).await,
+        Err(LocalError::NotesTargetChanged)
+    ));
 }
 
 #[tokio::test]
