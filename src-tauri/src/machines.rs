@@ -580,55 +580,71 @@ impl MachineManager {
         Ok(self.primary.clone())
     }
 
+    async fn collect_active_machine_statuses(&self, tokens_present: bool) -> (Vec<Value>, bool) {
+        let mut machines = Vec::new();
+        let mut primary_active = false;
+        let Ok(records) = self.registry.machines() else {
+            return (machines, primary_active);
+        };
+        for machine in records.into_iter().filter(|machine| machine.active) {
+            primary_active |= machine.legacy_default;
+            let Some(engine) = self.engines.read().await.get(&machine.id).cloned() else {
+                continue;
+            };
+            let mut value =
+                serde_json::to_value(engine.status().await).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("machineId".into(), Value::String(machine.id));
+                object.insert("name".into(), Value::String(machine.name));
+                if !tokens_present {
+                    object.insert("connected".into(), Value::Bool(false));
+                }
+            }
+            machines.push(value);
+        }
+        (machines, primary_active)
+    }
+
+    fn apply_connection_status(
+        &self,
+        object: &mut serde_json::Map<String, Value>,
+        tokens_present: bool,
+        primary_active: bool,
+    ) {
+        if tokens_present {
+            object.insert("connected".into(), Value::Bool(true));
+            if !primary_active {
+                object.insert("lastError".into(), Value::Null);
+                object.insert("lastErrorCode".into(), Value::Null);
+            }
+            return;
+        }
+        object.insert("connected".into(), Value::Bool(false));
+        if let Ok(Some(code)) = self.registry.setting("reconnect_required_reason") {
+            object.insert("lastErrorCode".into(), Value::String(code.clone()));
+            let message = if code == "SYNC_DEVICE_REVOKED" {
+                "This Sync installation is no longer authorized"
+            } else {
+                "Your MyBrewFolio connection needs to be renewed"
+            };
+            object.insert("lastError".into(), Value::String(message.into()));
+        }
+    }
+
     pub async fn status_json(&self) -> Value {
         let mut status =
             serde_json::to_value(self.primary.status().await).unwrap_or_else(|_| json!({}));
-        let mut machines = Vec::new();
         let reconcile_pending = self.account_reconcile_pending();
         let tokens_present =
             !reconcile_pending && self.credentials.tokens().ok().flatten().is_some();
-        let mut primary_active = false;
-        if !reconcile_pending {
-            if let Ok(records) = self.registry.machines() {
-                for machine in records.into_iter().filter(|machine| machine.active) {
-                    primary_active |= machine.legacy_default;
-                    if let Some(engine) = self.engines.read().await.get(&machine.id).cloned() {
-                        let mut value = serde_json::to_value(engine.status().await)
-                            .unwrap_or_else(|_| json!({}));
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert("machineId".into(), Value::String(machine.id));
-                            object.insert("name".into(), Value::String(machine.name));
-                            if !tokens_present {
-                                object.insert("connected".into(), Value::Bool(false));
-                            }
-                        }
-                        machines.push(value);
-                    }
-                }
-            }
-        }
+        let (machines, primary_active) = if reconcile_pending {
+            (Vec::new(), false)
+        } else {
+            self.collect_active_machine_statuses(tokens_present).await
+        };
         if let Some(object) = status.as_object_mut() {
             object.insert("machines".into(), Value::Array(machines));
-            if tokens_present {
-                object.insert("connected".into(), Value::Bool(true));
-                if !primary_active {
-                    object.insert("lastError".into(), Value::Null);
-                    object.insert("lastErrorCode".into(), Value::Null);
-                }
-            } else {
-                object.insert("connected".into(), Value::Bool(false));
-                if let Ok(Some(code)) = self.registry.setting("reconnect_required_reason") {
-                    object.insert("lastErrorCode".into(), Value::String(code.clone()));
-                    object.insert(
-                        "lastError".into(),
-                        Value::String(if code == "SYNC_DEVICE_REVOKED" {
-                            "This Sync installation is no longer authorized".into()
-                        } else {
-                            "Your MyBrewFolio connection needs to be renewed".into()
-                        }),
-                    );
-                }
-            }
+            self.apply_connection_status(object, tokens_present, primary_active);
         }
         status
     }

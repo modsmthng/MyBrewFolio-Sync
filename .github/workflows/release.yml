@@ -311,7 +311,12 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'MyBrewFolio Sync __VERSION__'
-          releaseBody: 'Hardens credential storage and OAuth recovery, improves desktop and headless reliability, and pins release workflow actions to immutable revisions.'
+          releaseBody: |
+            Security hardening and reliability release:
+            - Hardens credential storage, OAuth device pairing, desktop IPC boundaries, and headless/Home Assistant container defaults (non-root UID 10001).
+            - Improves async daemon shutdown and status handling.
+            - Existing logins and machine setups continue working without re-pairing.
+            - Docker / Unraid note: the official Unraid template (`--user=99:100`) and Docker named volumes require no changes. If you run the headless Docker image with a custom host bind mount previously owned exclusively by `root`, make the data directory writable by UID/GID `10001:10001` (or pass `--user`).
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false

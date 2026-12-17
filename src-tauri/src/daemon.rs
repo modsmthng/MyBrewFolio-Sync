@@ -720,7 +720,8 @@ async fn bind_control_socket(socket: &PathBuf) -> Result<UnixListener, String> {
             .map_err(|error| error.to_string())?;
     }
     let listener = UnixListener::bind(socket).map_err(|error| error.to_string())?;
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+    tokio::fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+        .await
         .map_err(|error| error.to_string())?;
     Ok(listener)
 }
@@ -980,7 +981,7 @@ async fn main() -> ExitCode {
             let listener = match tokio::net::TcpListener::bind("0.0.0.0:8099").await {
                 Ok(listener) => listener,
                 Err(error) => {
-                    let _ = fs::remove_file(&socket);
+                    let _ = tokio::fs::remove_file(&socket).await;
                     daemon_error(&format!("Cannot start Home Assistant ingress: {error}"));
                     return ExitCode::from(78);
                 }
@@ -988,8 +989,12 @@ async fn main() -> ExitCode {
             let root = env::var_os("MYBREWFOLIO_SYNC_WEB_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/usr/share/mybrewfolio-sync/web"));
-            if !root.join("index.html").is_file() {
-                let _ = fs::remove_file(&socket);
+            if !tokio::fs::metadata(root.join("index.html"))
+                .await
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+            {
+                let _ = tokio::fs::remove_file(&socket).await;
                 daemon_error("Home Assistant web assets are missing");
                 return ExitCode::from(78);
             }
@@ -1020,7 +1025,7 @@ async fn main() -> ExitCode {
             };
             manager.stop_all_workers().await;
             manager.checkpoint_all_wals().await;
-            let _ = fs::remove_file(&socket);
+            let _ = tokio::fs::remove_file(&socket).await;
             return exit_code;
         }
         runtime::run_daemon(
@@ -1033,7 +1038,7 @@ async fn main() -> ExitCode {
         .await;
         manager.stop_all_workers().await;
         manager.checkpoint_all_wals().await;
-        let _ = fs::remove_file(&socket);
+        let _ = tokio::fs::remove_file(&socket).await;
         return ExitCode::SUCCESS;
     }
     match execute_multi(&manager, command, args.to_vec()).await {

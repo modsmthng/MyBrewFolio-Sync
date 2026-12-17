@@ -325,6 +325,72 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn report_upload_progress(
+        &self,
+        device_id: &str,
+        progress: Option<(usize, usize)>,
+        uploaded_items: usize,
+        total_items: usize,
+    ) -> Result<(), EngineError> {
+        let Some((scanned_shots, total_shots)) = progress else {
+            return Ok(());
+        };
+        self.report_sync_progress(
+            device_id,
+            SyncProgress {
+                phase: SyncProgressPhase::Uploading,
+                scanned_shots,
+                total_shots,
+                uploaded_items: Some(uploaded_items),
+                total_items: Some(total_items),
+            },
+            true,
+        )
+        .await
+    }
+
+    fn apply_batch_results(
+        &self,
+        batch: &[SyncObject],
+        results: &[Value],
+    ) -> Result<(usize, usize, bool), EngineError> {
+        let mut invalid = 0;
+        let mut uploaded = 0;
+        let mut removed_any = false;
+        for result in results {
+            let (index, status) = batch_result_status(result);
+            if status == "invalid" {
+                invalid += 1;
+            }
+            let Some(object) = batch.get(index) else {
+                continue;
+            };
+            if status == "invalid" {
+                let reason = result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("MyBrewFolio rejected this item");
+                self.store.record_failure(
+                    Some(object),
+                    &object.kind,
+                    &object.source_key,
+                    "upload",
+                    reason,
+                )?;
+            } else {
+                self.store
+                    .clear_failure_stage(&object.kind, &object.source_key, "upload")?;
+            }
+            if is_terminal_batch_status(status) {
+                self.store
+                    .remove_pending(&object.kind, &object.source_key)?;
+                uploaded += 1;
+                removed_any = true;
+            }
+        }
+        Ok((invalid, uploaded, removed_any))
+    }
+
     pub(super) async fn flush_queue_with_progress(
         &self,
         device_id: &str,
@@ -333,20 +399,8 @@ impl SyncEngine {
         let mut invalid = 0;
         let total_items = self.store.pending_count()?;
         let mut uploaded_items = 0;
-        if let Some((scanned_shots, total_shots)) = progress {
-            self.report_sync_progress(
-                device_id,
-                SyncProgress {
-                    phase: SyncProgressPhase::Uploading,
-                    scanned_shots,
-                    total_shots,
-                    uploaded_items: Some(uploaded_items),
-                    total_items: Some(total_items),
-                },
-                true,
-            )
+        self.report_upload_progress(device_id, progress, uploaded_items, total_items)
             .await?;
-        }
         let mut last_progress_update = Instant::now();
         loop {
             let pending = self.store.pending(MAX_SYNC_BATCH_ITEMS)?;
@@ -375,59 +429,17 @@ impl SyncEngine {
             if results.is_empty() {
                 break;
             }
-            let mut removed_any = false;
-            for result in results {
-                let (index, status) = batch_result_status(result);
-                if status == "invalid" {
-                    invalid += 1;
-                }
-                if let Some(object) = batch.get(index) {
-                    if status == "invalid" {
-                        let reason = result
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("MyBrewFolio rejected this item");
-                        self.store.record_failure(
-                            Some(object),
-                            &object.kind,
-                            &object.source_key,
-                            "upload",
-                            reason,
-                        )?;
-                    } else {
-                        self.store.clear_failure_stage(
-                            &object.kind,
-                            &object.source_key,
-                            "upload",
-                        )?;
-                    }
-                    if is_terminal_batch_status(status) {
-                        self.store
-                            .remove_pending(&object.kind, &object.source_key)?;
-                        uploaded_items += 1;
-                        removed_any = true;
-                    }
-                }
-            }
+            let (batch_invalid, batch_uploaded, removed_any) =
+                self.apply_batch_results(&batch, results)?;
+            invalid += batch_invalid;
+            uploaded_items += batch_uploaded;
             if !removed_any {
                 return Err(CloudError::Rejected.into());
             }
-            if let Some((scanned_shots, total_shots)) = progress {
-                if last_progress_update.elapsed() >= StdDuration::from_secs(5) {
-                    self.report_sync_progress(
-                        device_id,
-                        SyncProgress {
-                            phase: SyncProgressPhase::Uploading,
-                            scanned_shots,
-                            total_shots,
-                            uploaded_items: Some(uploaded_items),
-                            total_items: Some(total_items),
-                        },
-                        true,
-                    )
+            if progress.is_some() && last_progress_update.elapsed() >= StdDuration::from_secs(5) {
+                self.report_upload_progress(device_id, progress, uploaded_items, total_items)
                     .await?;
-                    last_progress_update = Instant::now();
-                }
+                last_progress_update = Instant::now();
             }
         }
         Ok((invalid, total_items))
