@@ -20,7 +20,10 @@ export async function request(path, body, csrfToken) {
 export function pairingLink(value) {
   try {
     const url = new URL(value);
-    return url.origin === 'https://mybrewfolio.com' && url.pathname === '/v1/sync/device-auth/authorize'
+    return url.origin === 'https://mybrewfolio.com'
+      && url.pathname === '/v1/sync/device-auth/authorize'
+      && !url.username
+      && !url.password
       ? url.href : null;
   } catch { return null; }
 }

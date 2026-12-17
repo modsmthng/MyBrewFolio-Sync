@@ -103,7 +103,7 @@ docker compose up -d
 
 Preserve the existing project and `/data` volume; do not remove volumes during an update. Back up the **entire data directory including `state.key`**, protect it like account credentials, and restore it together. The key is stored alongside the encrypted credentials by default, so anyone who can read the complete volume can access them.
 
-If you use `MYBREWFOLIO_SYNC_CREDENTIAL_KEY_FILE`, keep its original setting and external key mount during updates and recovery. Moving to an empty volume or host folder creates a new local installation; to retain the existing one, stop Sync and copy all data and its key with private permissions. If you intentionally start empty, pair again and select the existing account machine.
+If you use `MYBREWFOLIO_SYNC_CREDENTIAL_KEY_FILE`, keep its original setting and external key mount during updates and recovery. Advanced Docker users who want to keep the encryption key out of `/data` backups can generate a 32-byte key (`head -c 32 /dev/urandom | base64 > sync-state.key && chmod 600 sync-state.key`), mount it read-only (for example via a Docker secret at `/run/secrets/sync_state_key`), and point `MYBREWFOLIO_SYNC_CREDENTIAL_KEY_FILE` at that path. Moving to an empty volume or host folder creates a new local installation; to retain the existing one, stop Sync and copy all data and its key with private permissions. If you intentionally start empty, pair again and select the existing account machine.
 
 ## Optional terminal helper
 

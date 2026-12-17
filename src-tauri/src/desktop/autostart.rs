@@ -70,14 +70,36 @@ pub(super) fn legacy_autostart_status(enabled: bool) -> AutostartStatus {
 
 #[cfg(target_os = "windows")]
 pub(super) fn windows_version() -> String {
-    std::process::Command::new("cmd")
-        .args(["/C", "ver"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Windows (version unavailable)".into())
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+    let mut info = RtlOsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status == 0 {
+        format!(
+            "Windows {}.{}.{}",
+            info.dw_major_version, info.dw_minor_version, info.dw_build_number
+        )
+    } else {
+        "Windows (version unavailable)".into()
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

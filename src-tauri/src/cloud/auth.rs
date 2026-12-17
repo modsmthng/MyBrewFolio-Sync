@@ -1,17 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{
-    log_http_failure, CloudClient, CloudError, DeviceAuthorizationInfo, DeviceAuthorizationPoll,
-    DeviceAuthorizationStart, PendingDeviceAuthorization, PendingOAuth, TokenResponse,
+    log_http_failure, read_bounded_json, validate_path_segment, CloudClient, CloudError,
+    DeviceAuthorizationInfo, DeviceAuthorizationPoll, DeviceAuthorizationStart,
+    PendingDeviceAuthorization, PendingOAuth, TokenResponse,
 };
 use crate::model::OAuthTokens;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use rand::{rngs::OsRng, RngCore};
-use reqwest::{header::AUTHORIZATION, RequestBuilder, Response, StatusCode};
+use reqwest::{
+    header::{HeaderValue, AUTHORIZATION},
+    RequestBuilder, Response, StatusCode,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use url::Url;
+
+const DESKTOP_OAUTH_TTL_SECONDS: i64 = 15 * 60;
+
+pub(crate) fn validate_verification_uri(
+    api_url: &str,
+    value: &str,
+    strict_origin: bool,
+) -> Result<(), CloudError> {
+    if value.chars().any(char::is_control) {
+        return Err(CloudError::OAuth);
+    }
+    let url = Url::parse(value).map_err(|_| CloudError::OAuth)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(CloudError::OAuth);
+    }
+    if strict_origin {
+        let api = Url::parse(api_url).map_err(|_| CloudError::NotConfigured)?;
+        if url.scheme() != api.scheme()
+            || url.host_str() != api.host_str()
+            || url.port_or_known_default() != api.port_or_known_default()
+            || url.path() != "/v1/sync/device-auth/authorize"
+        {
+            return Err(CloudError::OAuth);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) enum DesktopOAuthCallback {
     Authorized(String),
@@ -43,7 +78,14 @@ impl CloudClient {
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state);
-        Ok((url, PendingOAuth { verifier, state }))
+        Ok((
+            url,
+            PendingOAuth {
+                verifier,
+                state,
+                created_at: Some(Utc::now().timestamp()),
+            },
+        ))
     }
 
     pub fn authorization(&self) -> Result<(Url, PendingOAuth), CloudError> {
@@ -70,7 +112,9 @@ impl CloudClient {
             return Err(CloudError::OAuth);
         }
         let started: DeviceAuthorizationStart =
-            response.json().await.map_err(|_| CloudError::OAuth)?;
+            read_bounded_json(response, CloudError::OAuth).await?;
+        validate_path_segment(&started.request_id).map_err(|_| CloudError::OAuth)?;
+        validate_verification_uri(&self.config.api_url, &started.verification_uri, !cfg!(test))?;
         Ok((
             DeviceAuthorizationInfo {
                 user_code: started.user_code,
@@ -115,7 +159,13 @@ impl CloudClient {
                 return None;
             }
         }
-        if state.as_deref() != Some(pending.state.as_str()) {
+        if let Some(created_at) = pending.created_at {
+            if Utc::now().timestamp().saturating_sub(created_at) > DESKTOP_OAUTH_TTL_SECONDS {
+                return None;
+            }
+        }
+        let state = state?;
+        if state.as_bytes().ct_eq(pending.state.as_bytes()).unwrap_u8() != 1 {
             return None;
         }
         match (code, error) {
@@ -157,7 +207,7 @@ impl CloudClient {
             log_http_failure("authorization code exchange", response).await;
             return Err(CloudError::OAuth);
         }
-        let token: TokenResponse = response.json().await.map_err(|_| CloudError::OAuth)?;
+        let token: TokenResponse = read_bounded_json(response, CloudError::OAuth).await?;
         self.credentials
             .save_tokens(&OAuthTokens {
                 access_token: token.access_token,
@@ -171,11 +221,13 @@ impl CloudClient {
         &self,
         pending: &PendingDeviceAuthorization,
     ) -> Result<Option<()>, CloudError> {
+        let request_id =
+            validate_path_segment(&pending.request_id).map_err(|_| CloudError::OAuth)?;
         let response = self
             .http
             .post(format!(
                 "{}/v1/sync/device-auth/requests/{}/poll",
-                self.config.api_url, pending.request_id
+                self.config.api_url, request_id
             ))
             .json(&json!({ "pollToken": pending.poll_token }))
             .send()
@@ -192,7 +244,7 @@ impl CloudClient {
             return Err(CloudError::OAuth);
         }
         let result: DeviceAuthorizationPoll =
-            response.json().await.map_err(|_| CloudError::OAuth)?;
+            read_bounded_json(response, CloudError::OAuth).await?;
         if result.status != "authorized" {
             return Ok(None);
         }
@@ -225,7 +277,7 @@ impl CloudClient {
         if rejected_token.is_some_and(|token| token != tokens.access_token)
             || (rejected_token.is_none() && tokens.expires_at > Utc::now().timestamp() + 60)
         {
-            return Ok(tokens.access_token);
+            return Ok(tokens.access_token.clone());
         }
         let refresh = tokens
             .refresh_token
@@ -244,11 +296,14 @@ impl CloudClient {
             .map_err(|_| CloudError::Unreachable)?;
         if !response.status().is_success() {
             let status = response.status();
-            let error = response.json::<Value>().await.ok().and_then(|body| {
-                body.get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+            let error = read_bounded_json::<Value>(response, CloudError::OAuth)
+                .await
+                .ok()
+                .and_then(|body| {
+                    body.get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
             eprintln!(
                 "token refresh: HTTP {status} oauth_error={}",
                 if error.as_deref() == Some("invalid_grant") {
@@ -265,14 +320,14 @@ impl CloudClient {
                 CloudError::OAuth
             });
         }
-        let refreshed: TokenResponse = response.json().await.map_err(|_| CloudError::OAuth)?;
+        let refreshed: TokenResponse = read_bounded_json(response, CloudError::OAuth).await?;
         tokens.access_token = refreshed.access_token;
         tokens.refresh_token = refreshed.refresh_token.or(Some(refresh));
         tokens.expires_at = Utc::now().timestamp() + refreshed.expires_in.unwrap_or(3600);
         self.credentials
             .save_tokens(&tokens)
             .map_err(|_| CloudError::OAuth)?;
-        Ok(tokens.access_token)
+        Ok(tokens.access_token.clone())
     }
 
     pub(super) async fn authorized(
@@ -307,11 +362,14 @@ impl CloudClient {
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let code = response.json::<Value>().await.ok().and_then(|body| {
-            body.pointer("/details/code")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
+        let code = read_bounded_json::<Value>(response, CloudError::Rejected)
+            .await
+            .ok()
+            .and_then(|body| {
+                body.pointer("/details/code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
         if code.as_deref() == Some("SYNC_DEVICE_REVOKED") {
             return Err(CloudError::Revoked);
         }
@@ -321,17 +379,27 @@ impl CloudClient {
         // A stale access token can be rejected before its local expiry. One
         // forced refresh and retry distinguishes that from a revoked device.
         let token = self.refresh_access_token(Some(&attempted_token)).await?;
-        let response = retry
-            .bearer_auth(token)
-            .send()
+        let mut retry_request = retry.build().map_err(|_| CloudError::Rejected)?;
+        let mut auth_header =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| CloudError::OAuth)?;
+        auth_header.set_sensitive(true);
+        retry_request
+            .headers_mut()
+            .insert(AUTHORIZATION, auth_header);
+        let response = self
+            .http
+            .execute(retry_request)
             .await
             .map_err(|_| CloudError::Unreachable)?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            let code = response.json::<Value>().await.ok().and_then(|body| {
-                body.pointer("/details/code")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+            let code = read_bounded_json::<Value>(response, CloudError::Rejected)
+                .await
+                .ok()
+                .and_then(|body| {
+                    body.pointer("/details/code")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
             return Err(if code.as_deref() == Some("SYNC_DEVICE_REVOKED") {
                 CloudError::Revoked
             } else {

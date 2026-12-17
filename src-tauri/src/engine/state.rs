@@ -392,7 +392,7 @@ impl SyncEngine {
             .unwrap_or_else(|| "gaggimate.local".into());
         let local = GaggiMateClient::new(&host)?;
         let mut inventory = Vec::new();
-        for (id, _) in local.profiles().await? {
+        for id in local.profile_ids().await? {
             inventory.push(serde_json::json!({ "kind": "profile", "sourceKey": id }));
         }
         for entry in local.shot_index().await? {
@@ -423,7 +423,13 @@ impl SyncEngine {
         Ok(result)
     }
 
+    pub fn checkpoint_wal(&self) {
+        let _ = self.store.checkpoint_wal();
+    }
+
     pub async fn disconnect(&self) -> Result<Value, EngineError> {
+        let _paused = self.pause_operations().await;
+        self.clear_pending_oauth().await;
         let server_revoked = match self.store.setting("device_id")? {
             Some(device_id) => tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -436,6 +442,8 @@ impl SyncEngine {
         let credentials_removed = self.credentials.delete_tokens().is_ok();
         self.store.clear_account_data()?;
         self.store.remove_setting("reconnect_required_reason")?;
+        let _ = self.store.remove_setting("device_auth_url");
+        let _ = self.store.remove_setting("device_auth_expires");
         self.credentials.delete_pending_device_authorization()?;
         self.store.set_setting("headless_pairing_disabled", "1")?;
         let host = self

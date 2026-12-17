@@ -10,6 +10,22 @@ use std::sync::{atomic::Ordering, Arc};
 use tauri::{Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 
+pub(super) fn clear_completed_restart_version(store: &AppStore, current_version: &str) {
+    let Ok(Some(stored)) = store.setting(UPDATE_RESTART_VERSION) else {
+        return;
+    };
+    let completed = match (
+        semver::Version::parse(current_version.trim_start_matches('v')),
+        semver::Version::parse(stored.trim_start_matches('v')),
+    ) {
+        (Ok(current), Ok(target)) => current >= target,
+        _ => current_version == stored,
+    };
+    if completed {
+        let _ = store.remove_setting(UPDATE_RESTART_VERSION);
+    }
+}
+
 pub(super) fn stored_update_status(
     store: &AppStore,
     restart_state: &UpdateRestartState,
@@ -23,6 +39,7 @@ pub(super) fn stored_update_status(
     if public_key.is_empty() {
         return Ok(UpdateStatus::NotConfigured);
     }
+    clear_completed_restart_version(store, env!("CARGO_PKG_VERSION"));
     if let Some(version) = store
         .setting(UPDATE_RESTART_VERSION)
         .map_err(|error| error.to_string())?
@@ -171,7 +188,8 @@ pub(super) async fn run_update_check(
 ) -> UpdateStatus {
     match check_for_update(app, store, restart_state, force).await {
         Ok(status) => status,
-        Err(_) => {
+        Err(error) => {
+            eprintln!("update check failed: {error}");
             let status = UpdateStatus::Error {
                 message: UPDATE_CHECK_FAILED_MESSAGE.into(),
             };
@@ -220,7 +238,8 @@ pub(super) async fn install_update(
 ) -> Result<UpdateStatus, String> {
     match install_available_update(&app, &store, &restart_state).await {
         Ok(status) => Ok(status),
-        Err(_) => {
+        Err(error) => {
+            eprintln!("update install failed: {error}");
             let status = UpdateStatus::Error {
                 message: UPDATE_INSTALL_FAILED_MESSAGE.into(),
             };

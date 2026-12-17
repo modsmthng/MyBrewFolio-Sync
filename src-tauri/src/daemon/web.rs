@@ -15,12 +15,18 @@ use mybrewfolio_sync_lib::{local::normalize_host, machines::MachineManager};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
+
+const INGRESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_CONCURRENT_INGRESS_REQUESTS: usize = 32;
 
 #[derive(Clone)]
 struct WebState {
@@ -28,6 +34,7 @@ struct WebState {
     setup: watch::Receiver<Value>,
     root: PathBuf,
     csrf: String,
+    request_slots: Arc<tokio::sync::Semaphore>,
 }
 
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -56,25 +63,42 @@ async fn ingress_guard(State(state): State<WebState>, request: Request, next: Ne
         return StatusCode::FORBIDDEN.into_response();
     }
     let headers = request.headers();
-    if headers
-        .get("sec-fetch-site")
-        .is_some_and(|value| value == "cross-site")
+    let is_api = request.uri().path().starts_with("/api/");
+    let is_mutation = request.method() != Method::GET && request.method() != Method::HEAD;
+    let bad_fetch_site = headers.get("sec-fetch-site").is_some_and(|value| {
+        if is_api || is_mutation {
+            value != "same-origin"
+        } else {
+            value == "cross-site"
+        }
+    });
+    let csrf_mismatch = is_mutation
+        && !headers
+            .get("x-mybrewfolio-csrf")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|provided| {
+                provided.as_bytes().ct_eq(state.csrf.as_bytes()).unwrap_u8() == 1
+            });
+    if bad_fetch_site
         || headers
             .get(header::ORIGIN)
             .is_some_and(|value| value == "null")
-        || (request.method() != Method::GET
-            && request.method() != Method::HEAD
-            && headers
-                .get("x-mybrewfolio-csrf")
-                .and_then(|value| value.to_str().ok())
-                != Some(&state.csrf))
+        || csrf_mismatch
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut response = next.run(request).await;
+    let Ok(_permit) = state.request_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut response = match tokio::time::timeout(INGRESS_REQUEST_TIMEOUT, next.run(request)).await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+    headers.insert("x-frame-options", "SAMEORIGIN".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
     headers.insert(header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'; object-src 'none'".parse().unwrap());
@@ -212,7 +236,12 @@ async fn asset(State(state): State<WebState>, uri: Uri) -> Response {
         "png" => "image/png",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    match tokio::fs::read(state.root.join(path)).await {
+    let full_path = state.root.join(path);
+    match tokio::fs::symlink_metadata(&full_path).await {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    }
+    match tokio::fs::read(&full_path).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -229,22 +258,28 @@ fn router(state: WebState) -> Router {
         .with_state(state)
 }
 
-pub(super) async fn serve(
+pub(super) async fn serve<F>(
     listener: TcpListener,
     manager: Arc<MachineManager>,
     setup: watch::Receiver<Value>,
     root: PathBuf,
-) -> std::io::Result<()> {
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let state = WebState {
         manager,
         setup,
         root,
         csrf: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        request_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INGRESS_REQUESTS)),
     };
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
 }
 

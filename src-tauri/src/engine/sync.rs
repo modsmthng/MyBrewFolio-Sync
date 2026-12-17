@@ -24,6 +24,7 @@ use super::{
 };
 
 const BREW_CHECK_INTERVAL: StdDuration = StdDuration::from_secs(30);
+const MAX_BREW_DEFER_DURATION: StdDuration = StdDuration::from_secs(10 * 60);
 
 pub(crate) enum SyncAttempt {
     Complete,
@@ -33,6 +34,7 @@ pub(crate) enum SyncAttempt {
 pub(super) struct DeferredBrew {
     host: String,
     device_id: String,
+    started_at: TokioInstant,
     recheck_at: TokioInstant,
 }
 
@@ -373,6 +375,7 @@ impl SyncEngine {
             if results.is_empty() {
                 break;
             }
+            let mut removed_any = false;
             for result in results {
                 let (index, status) = batch_result_status(result);
                 if status == "invalid" {
@@ -402,8 +405,12 @@ impl SyncEngine {
                         self.store
                             .remove_pending(&object.kind, &object.source_key)?;
                         uploaded_items += 1;
+                        removed_any = true;
                     }
                 }
+            }
+            if !removed_any {
+                return Err(CloudError::Rejected.into());
             }
             if let Some((scanned_shots, total_shots)) = progress {
                 if last_progress_update.elapsed() >= StdDuration::from_secs(5) {
@@ -675,11 +682,18 @@ impl SyncEngine {
         Ok(())
     }
 
-    async fn defer_for_brew(&self, host: &str, device_id: &str) -> SyncAttempt {
-        let recheck_at = TokioInstant::now() + BREW_CHECK_INTERVAL;
+    async fn defer_for_brew(
+        &self,
+        host: &str,
+        device_id: &str,
+        started_at: Option<TokioInstant>,
+    ) -> SyncAttempt {
+        let now = TokioInstant::now();
+        let recheck_at = now + BREW_CHECK_INTERVAL;
         *self.deferred_brew.lock().await = Some(DeferredBrew {
             host: host.into(),
             device_id: device_id.into(),
+            started_at: started_at.unwrap_or(now),
             recheck_at,
         });
         SyncAttempt::WaitingForBrew(recheck_at)
@@ -701,16 +715,28 @@ impl SyncEngine {
             .store
             .setting("machine_host")?
             .unwrap_or_else(|| "gaggimate.local".into());
-        let deferred = self
-            .deferred_brew
-            .lock()
-            .await
-            .as_ref()
-            .filter(|brew| brew.host == host && brew.device_id == device_id)
-            .map(|brew| brew.recheck_at);
-        if let Some(recheck_at) = deferred.filter(|at| *at > TokioInstant::now()) {
+        let now = TokioInstant::now();
+        let deferred = {
+            let mut slot = self.deferred_brew.lock().await;
+            match slot
+                .as_ref()
+                .filter(|brew| brew.host == host && brew.device_id == device_id)
+            {
+                Some(brew)
+                    if now.saturating_duration_since(brew.started_at)
+                        >= MAX_BREW_DEFER_DURATION =>
+                {
+                    *slot = None;
+                    None
+                }
+                Some(brew) => Some((brew.started_at, brew.recheck_at)),
+                None => None,
+            }
+        };
+        if let Some((_, recheck_at)) = deferred.filter(|(_, at)| *at > now) {
             return Ok(SyncAttempt::WaitingForBrew(recheck_at));
         }
+        let deferred_started = deferred.map(|(started_at, _)| started_at);
         let _full_sync_slot = self.cloud.full_sync_slot().await;
         self.status.write().await.syncing = true;
         let (reachable_sender, mut reachable_receiver) = tokio::sync::mpsc::channel(1);
@@ -733,8 +759,10 @@ impl SyncEngine {
             };
             let local = match GaggiMateClient::new(&host) {
                 Ok(local) => local.with_reachability_notifier(reachable_sender.clone()),
-                Err(LocalError::Unreachable) if deferred.is_some() => {
-                    return Ok(self.defer_for_brew(&host, &device_id).await);
+                Err(LocalError::Unreachable) if deferred_started.is_some() => {
+                    return Ok(self
+                        .defer_for_brew(&host, &device_id, deferred_started)
+                        .await);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -742,8 +770,10 @@ impl SyncEngine {
                 let _machine_guard = self.profile_store_lock.lock().await;
                 local.brew_status().await
             };
-            if brewing == Some(true) || (brewing.is_none() && deferred.is_some()) {
-                return Ok(self.defer_for_brew(&host, &device_id).await);
+            if brewing == Some(true) || (brewing.is_none() && deferred_started.is_some()) {
+                return Ok(self
+                    .defer_for_brew(&host, &device_id, deferred_started)
+                    .await);
             }
             *self.deferred_brew.lock().await = None;
             let configured = state
@@ -762,6 +792,13 @@ impl SyncEngine {
             if !cloud_unreachable {
                 let maintenance = {
                     let _machine_guard = self.profile_store_lock.lock().await;
+                    let current_host = self
+                        .store
+                        .setting("machine_host")?
+                        .unwrap_or_else(|| "gaggimate.local".into());
+                    if !local.matches_host(&current_host) {
+                        return Ok(SyncAttempt::Complete);
+                    }
                     local.maintenance().await
                 };
                 if let Ok(snapshot) = maintenance {
@@ -798,6 +835,13 @@ impl SyncEngine {
             // serialized even though their cloud work is independent.
             let skipped = {
                 let _machine_guard = self.profile_store_lock.lock().await;
+                let current_host = self
+                    .store
+                    .setting("machine_host")?
+                    .unwrap_or_else(|| "gaggimate.local".into());
+                if !local.matches_host(&current_host) {
+                    return Ok(SyncAttempt::Complete);
+                }
                 self.queue_local_changes_with_progress(
                     &local,
                     &state,

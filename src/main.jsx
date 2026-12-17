@@ -11,7 +11,7 @@ import syncLogo from '../assets/textlogosync.svg';
 
 function SyncLogo({ compact = false }) {
   return (
-    <span className={`mark${compact ? ' compact' : ''}`} style={{ maskImage: `url(${syncLogo})`, WebkitMaskImage: `url(${syncLogo})` }}>
+    <span className={`mark${compact ? ' compact' : ''}`}>
       <img className="visually-hidden" src={syncLogo} alt="MyBrewFolio Sync" />
     </span>
   );

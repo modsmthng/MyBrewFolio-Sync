@@ -2,9 +2,14 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::{cloud::CloudError, model::AppStatus};
+use crate::{cloud::CloudError, local::LocalError, model::AppStatus};
 
-use super::{hash_value, normalized_notes, EngineError, SyncEngine};
+use super::{
+    hash_value, normalized_notes, parse_shot_source_key, EngineError, NotesWriteOutcome, SyncEngine,
+};
+
+const MAX_NOTES_BACKUP_ITEMS: usize = 10_000;
+const MAX_NOTES_BACKUP_BYTES: usize = 32 * 1024 * 1024;
 
 impl SyncEngine {
     async fn create_notes_backup(&self, slot: &str) -> Result<String, EngineError> {
@@ -17,21 +22,35 @@ impl SyncEngine {
             .and_then(Value::as_str)
             .ok_or(CloudError::Rejected)?
             .to_string();
+        let entries = local.shot_index().await?;
+        if entries.len() > MAX_NOTES_BACKUP_ITEMS {
+            return Err(LocalError::InvalidData.into());
+        }
         let mut items = Vec::new();
-        for entry in local.shot_index().await? {
+        let mut total_bytes = 0usize;
+        for entry in entries {
             let notes = normalized_notes(
                 local
                     .notes(entry.id)
                     .await?
                     .unwrap_or_else(|| serde_json::json!({})),
             );
-            items.push(serde_json::json!({
+            let item = serde_json::json!({
                 "sourceKey": format!("{}:{}", entry.id, entry.timestamp),
                 "machineShotId": entry.id.to_string(),
                 "shotTimestamp": entry.timestamp,
                 "notesHash": hash_value(&notes),
                 "notes": notes,
-            }));
+            });
+            total_bytes = total_bytes.saturating_add(
+                serde_json::to_vec(&item)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(usize::MAX),
+            );
+            if total_bytes > MAX_NOTES_BACKUP_BYTES {
+                return Err(LocalError::InvalidData.into());
+            }
+            items.push(item);
         }
         for chunk in items.chunks(25) {
             self.cloud
@@ -205,6 +224,8 @@ impl SyncEngine {
         backup_id: &str,
         source_keys: &[String],
     ) -> Result<Value, EngineError> {
+        let _sync = self.sync_lock.lock().await;
+        let _machine = self.profile_store_lock.lock().await;
         let device_id = self.device_id()?;
         self.create_notes_backup("latest").await?;
         let local = self.local_client()?;
@@ -238,11 +259,7 @@ impl SyncEngine {
                 skipped += 1;
                 continue;
             }
-            let Some(id) = source_key
-                .split(':')
-                .next()
-                .and_then(|value| value.parse::<u32>().ok())
-            else {
+            let Some(target) = parse_shot_source_key(source_key) else {
                 skipped += 1;
                 continue;
             };
@@ -251,7 +268,23 @@ impl SyncEngine {
                 .or_else(|| item.get("notes"))
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
-            let actual = local.save_notes(id, &notes).await?;
+            let before_notes = local
+                .notes(target.0)
+                .await?
+                .unwrap_or_else(|| serde_json::json!({}));
+            let before_hash = hash_value(&normalized_notes(before_notes));
+            let actual = match self
+                .write_and_verify_notes(&local, target, &before_hash, &notes)
+                .await
+            {
+                Ok(NotesWriteOutcome::Applied(actual)) => actual,
+                Ok(NotesWriteOutcome::Conflict(_) | NotesWriteOutcome::Unverified)
+                | Err(LocalError::NotesTargetChanged) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let actual_hash = hash_value(&actual);
             let expected_hash = item
                 .get("notes_hash")

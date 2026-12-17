@@ -126,6 +126,33 @@ impl MachineManager {
         )?))
     }
 
+    pub(crate) fn account_reconcile_pending(&self) -> bool {
+        self.registry
+            .setting("account_reconcile_pending")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    }
+
+    pub(crate) fn remove_extra_machine_files(&self, machine_id: &str) {
+        let Ok(id) = Uuid::parse_str(machine_id) else {
+            return;
+        };
+        for suffix in ["", "-wal", "-shm"] {
+            let path = self.root.join(format!("machine-{id}.sqlite{suffix}"));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub async fn checkpoint_all_wals(&self) {
+        let _ = self.registry.checkpoint_wal();
+        let engines = self.engines.read().await;
+        for engine in self.known_engines(&engines) {
+            engine.checkpoint_wal();
+        }
+    }
+
     pub fn primary(&self) -> Arc<SyncEngine> {
         self.primary.clone()
     }
@@ -403,9 +430,16 @@ impl MachineManager {
         // otherwise be sleeping between retries while holding that gate.
         self.stop_workers(machine_id).await;
         let _run = gate.lock().await;
-        let _guards = engine.pause_operations().await;
-        drop(_guards);
-        drop(_run);
+        let _ = engine.clear_local_account_data().await;
+        if !machine.legacy_default {
+            self.engines.write().await.remove(machine_id);
+            self.run_gates.write().await.remove(machine_id);
+            drop(_run);
+            drop(engine);
+            self.remove_extra_machine_files(machine_id);
+        } else {
+            drop(_run);
+        }
         drop(attachment);
         drop(account);
         // Local removal takes effect immediately. Keep the server request alive
@@ -466,6 +500,9 @@ impl MachineManager {
     }
 
     pub async fn active_engines(&self) -> Vec<(String, Arc<SyncEngine>)> {
+        if self.account_reconcile_pending() {
+            return Vec::new();
+        }
         let mut result = Vec::new();
         if let Ok(records) = self.registry.machines() {
             let engines = self.engines.read().await;
@@ -481,15 +518,16 @@ impl MachineManager {
     pub async fn register_worker<T>(&self, machine_id: &str, handle: &JoinHandle<T>) -> bool {
         let _account = self.account_gate.read().await;
         let mut workers = self.worker_aborts.lock().await;
-        let active = self
-            .registry
-            .machines()
-            .map(|records| {
-                records
-                    .iter()
-                    .any(|machine| machine.id == machine_id && machine.active)
-            })
-            .unwrap_or(false);
+        let active = !self.account_reconcile_pending()
+            && self
+                .registry
+                .machines()
+                .map(|records| {
+                    records
+                        .iter()
+                        .any(|machine| machine.id == machine_id && machine.active)
+                })
+                .unwrap_or(false);
         if !active {
             handle.abort();
             return false;
@@ -546,22 +584,26 @@ impl MachineManager {
         let mut status =
             serde_json::to_value(self.primary.status().await).unwrap_or_else(|_| json!({}));
         let mut machines = Vec::new();
-        let tokens_present = self.credentials.tokens().ok().flatten().is_some();
+        let reconcile_pending = self.account_reconcile_pending();
+        let tokens_present =
+            !reconcile_pending && self.credentials.tokens().ok().flatten().is_some();
         let mut primary_active = false;
-        if let Ok(records) = self.registry.machines() {
-            for machine in records.into_iter().filter(|machine| machine.active) {
-                primary_active |= machine.legacy_default;
-                if let Some(engine) = self.engines.read().await.get(&machine.id).cloned() {
-                    let mut value =
-                        serde_json::to_value(engine.status().await).unwrap_or_else(|_| json!({}));
-                    if let Some(object) = value.as_object_mut() {
-                        object.insert("machineId".into(), Value::String(machine.id));
-                        object.insert("name".into(), Value::String(machine.name));
-                        if !tokens_present {
-                            object.insert("connected".into(), Value::Bool(false));
+        if !reconcile_pending {
+            if let Ok(records) = self.registry.machines() {
+                for machine in records.into_iter().filter(|machine| machine.active) {
+                    primary_active |= machine.legacy_default;
+                    if let Some(engine) = self.engines.read().await.get(&machine.id).cloned() {
+                        let mut value = serde_json::to_value(engine.status().await)
+                            .unwrap_or_else(|_| json!({}));
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("machineId".into(), Value::String(machine.id));
+                            object.insert("name".into(), Value::String(machine.name));
+                            if !tokens_present {
+                                object.insert("connected".into(), Value::Bool(false));
+                            }
                         }
+                        machines.push(value);
                     }
-                    machines.push(value);
                 }
             }
         }
@@ -619,7 +661,13 @@ impl MachineManager {
             return Ok(());
         }
         self.stop_all_workers().await;
-        for engine in self.engines.read().await.values() {
+        self.primary.clear_pending_oauth().await;
+        let _ = self.registry.remove_setting("account_reconcile_pending");
+        let engines = {
+            let map = self.engines.read().await;
+            self.known_engines(&map)
+        };
+        for engine in engines {
             engine
                 .clear_local_account_data()
                 .await
@@ -698,6 +746,9 @@ impl MachineManager {
     }
 
     pub async fn sync_all(&self) -> Vec<(String, Result<(), String>)> {
+        if self.account_reconcile_pending() {
+            return Vec::new();
+        }
         let mut records: Vec<_> = self
             .registry
             .machines()
@@ -761,7 +812,6 @@ impl MachineManager {
                 all_server_revoked = false;
             }
         }
-        let _primary_paused = self.primary.pause_operations().await;
         let mut result = self
             .primary
             .disconnect()
@@ -780,8 +830,13 @@ impl MachineManager {
         self.registry
             .clear_machines()
             .map_err(|error| error.to_string())?;
+        let _ = self.registry.remove_setting("account_reconcile_pending");
+        self.primary.clear_pending_oauth().await;
         self.engines.write().await.clear();
         self.run_gates.write().await.clear();
+        for machine in records.iter().filter(|machine| !machine.legacy_default) {
+            self.remove_extra_machine_files(&machine.id);
+        }
         self.auth_loss_handled.store(false, Ordering::SeqCst);
         Ok(result)
     }

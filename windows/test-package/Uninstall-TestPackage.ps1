@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$identityName = "__IDENTITY_NAME__"
+$identityName = '__IDENTITY_NAME__'
 $certificatePath = Join-Path $root "MyBrewFolio-Sync-Store-Test.cer"
 
 function Test-IsAdministrator {

@@ -256,7 +256,7 @@ fn authorization_uses_pkce_and_a_random_state() {
         url.query_pairs()
             .find(|(key, _)| key == "state")
             .map(|(_, value)| value),
-        Some(pending.state.into())
+        Some(pending.state.clone().into())
     );
     assert!(!pending.verifier.is_empty());
 }
@@ -443,6 +443,10 @@ async fn stale_access_token_refreshes_and_retries_once() {
     let requests = observed.lock().expect("requests");
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("Bearer new-access"));
+    assert!(
+        !requests[2].contains("Bearer stale"),
+        "stale Authorization header must be replaced, not appended"
+    );
 }
 
 #[tokio::test]

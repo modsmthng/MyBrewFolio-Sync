@@ -32,7 +32,8 @@ RUN cargo build --locked --release --no-default-features --features headless-web
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-  && groupadd --gid 10001 mybrewfolio-sync && useradd --uid 10001 --gid mybrewfolio-sync --home-dir /data --create-home --shell /usr/sbin/nologin mybrewfolio-sync
+  && groupadd --gid 10001 mybrewfolio-sync && useradd --uid 10001 --gid mybrewfolio-sync --home-dir /data --create-home --shell /usr/sbin/nologin mybrewfolio-sync \
+  && chmod 700 /data
 USER mybrewfolio-sync:mybrewfolio-sync
 VOLUME ["/data"]
 ENV MYBREWFOLIO_SYNC_DATA_DIR=/data
@@ -50,6 +51,7 @@ COPY home-assistant/entrypoint.sh /usr/local/bin/home-assistant-entrypoint
 RUN chmod 755 /usr/local/bin/home-assistant-entrypoint
 ENV MYBREWFOLIO_SYNC_DATA_DIR=/data/state
 LABEL io.hass.type="addon" io.hass.name="MyBrewFolio Sync" io.hass.description="GaggiMate to MyBrewFolio synchronization"
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD setpriv --reuid=10001 --regid=10001 --init-groups --no-new-privs -- mybrewfolio-syncd health
 ENTRYPOINT ["/usr/local/bin/home-assistant-entrypoint"]
 CMD ["daemon", "--home-assistant"]
 

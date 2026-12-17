@@ -147,8 +147,14 @@ COMPOSE_FILE="$INSTALL_DIR/compose.yaml"
 ENV_FILE="$INSTALL_DIR/.env"
 HELPER_FILE="$INSTALL_DIR/sync"
 
-if [ -e "$COMPOSE_FILE" ]; then
+if [ -e "$COMPOSE_FILE" ] || [ -L "$COMPOSE_FILE" ]; then
   printf '%s\n' "Refusing to overwrite existing configuration: $COMPOSE_FILE" >&2
+  printf '%s\n' "Edit it manually or choose MYBREWFOLIO_SYNC_HOME with an empty directory." >&2
+  exit 73
+fi
+
+if [ -e "$ENV_FILE" ] || [ -L "$ENV_FILE" ]; then
+  printf '%s\n' "Refusing to overwrite existing environment file: $ENV_FILE" >&2
   printf '%s\n' "Edit it manually or choose MYBREWFOLIO_SYNC_HOME with an empty directory." >&2
   exit 73
 fi
@@ -162,6 +168,12 @@ services:
   sync:
     image: ghcr.io/modsmthng/mybrewfolio-sync:latest
     restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       MYBREWFOLIO_SYNC_GAGGIMATE_HOST: ${MYBREWFOLIO_SYNC_GAGGIMATE_HOST}
     volumes:

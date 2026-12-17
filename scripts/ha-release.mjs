@@ -63,7 +63,7 @@ async function main() {
     releaseVersion(`v${version}`, pkg.version);
     const tests = await Promise.all(files.map(file => readFile(file, 'utf8').then(JSON.parse)));
     if (!PLATFORMS.every(platform => tests.some(test => test.platform === platform && test.sha === sha && test.passed === true))) throw new Error('Missing successful architecture tests for this commit');
-    const receipt = { version, sha, image: `${IMAGE}:${version}`, digest, testedPlatforms: PLATFORMS, platformDigests: Object.fromEntries(PLATFORMS.map(platform => [platform, tests.find(test => test.platform === platform).digest])) };
+    const receipt = { version, sha, image: `${IMAGE}:${version}`, digest, testedPlatforms: PLATFORMS, platformDigests: Object.fromEntries(PLATFORMS.map(platform => [platform, tests.find(test => test.platform === platform && test.sha === sha && test.passed === true).digest])) };
     if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('Invalid image digest');
     await writeFile(destination, JSON.stringify(receipt, null, 2) + '\n');
   } else if (command === 'catalog') {

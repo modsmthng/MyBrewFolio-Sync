@@ -4,11 +4,9 @@
   "description": "Capabilities required by the MyBrewFolio Sync desktop window",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:event:default",
-    "autostart:default",
-    "deep-link:default",
-    "opener:default",
-    "updater:default"
+    "core:app:allow-version",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "deep-link:default"
   ]
 }

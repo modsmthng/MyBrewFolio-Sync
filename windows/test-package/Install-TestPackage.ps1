@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$identityName = "__IDENTITY_NAME__"
+$identityName = '__IDENTITY_NAME__'
 $certificatePath = Join-Path $root "MyBrewFolio-Sync-Store-Test.cer"
 $msixPath = Join-Path $root "MyBrewFolio-Sync-Store-Test.msix"
 $vclibsPath = Join-Path $root "Microsoft.VCLibs.x64.14.00.Desktop.appx"

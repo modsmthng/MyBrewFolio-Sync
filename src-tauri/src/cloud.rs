@@ -88,13 +88,66 @@ impl CloudConfig {
     }
 }
 
+const CLOUD_JSON_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const CLOUD_ERROR_BODY_LIMIT: usize = 4 * 1024;
+
+pub(crate) fn validate_path_segment<'a>(value: &'a str) -> Result<&'a str, CloudError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(CloudError::Rejected);
+    }
+    Ok(value)
+}
+
+pub(super) async fn read_bounded_bytes(
+    mut response: Response,
+    limit: usize,
+) -> Result<Vec<u8>, CloudError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| CloudError::Unreachable)?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(CloudError::Rejected);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(super) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    response: Response,
+    error: CloudError,
+) -> Result<T, CloudError> {
+    let Ok(bytes) = read_bounded_bytes(response, CLOUD_JSON_BODY_LIMIT).await else {
+        return Err(error);
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(error),
+    }
+}
+
 /// Every non-2xx response collapses into a deliberately vague user-facing
 /// error. Record the HTTP status and a bounded server detail on stderr for
 /// diagnostics; only failure bodies are logged, and they are truncated.
 async fn log_http_failure(context: &str, response: Response) {
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    let detail: String = body.trim().chars().take(200).collect();
+    let bytes = read_bounded_bytes(response, CLOUD_ERROR_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    let detail: String = String::from_utf8_lossy(&bytes)
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(200)
+        .collect();
     eprintln!("{context}: HTTP {status} {detail}");
 }
 
@@ -113,13 +166,15 @@ fn companion_capabilities() -> Value {
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct PendingOAuth {
     pub verifier: String,
     pub state: String,
+    #[serde(default)]
+    pub created_at: Option<i64>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct PendingDeviceAuthorization {
     pub oauth: PendingOAuth,
     pub request_id: String,
@@ -172,6 +227,7 @@ pub struct CloudClient {
 impl CloudClient {
     pub fn new(credentials: Arc<dyn CredentialStore>) -> Result<Self, CloudError> {
         let http = reqwest::Client::builder()
+            .https_only(!cfg!(any(test, debug_assertions)))
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
@@ -213,7 +269,7 @@ impl CloudClient {
                 }),
             )
             .await?;
-        let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+        let body: Value = read_bounded_json(response, CloudError::Rejected).await?;
         let device = body.get("device").ok_or(CloudError::Rejected)?;
         Ok(DeviceRegistration {
             id: device
@@ -251,18 +307,19 @@ impl CloudClient {
             .map_err(|_| CloudError::NotConfigured)?;
         url.query_pairs_mut()
             .append_pair("installationId", installation_id);
+        let path_and_query = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        };
         let request = self
-            .authorized(
-                reqwest::Method::GET,
-                url.as_str().trim_start_matches(&self.config.api_url),
-            )
+            .authorized(reqwest::Method::GET, &path_and_query)
             .await?;
         let response = self.send_authorized(request).await?;
         if !response.status().is_success() {
             log_http_failure("machine list", response).await;
             return Err(CloudError::Rejected);
         }
-        let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+        let body: Value = read_bounded_json(response, CloudError::Rejected).await?;
         body.get("machines")
             .and_then(Value::as_array)
             .cloned()
@@ -302,6 +359,7 @@ impl CloudClient {
         machine_id: &str,
         installation_id: &str,
     ) -> Result<DeviceRegistration, CloudError> {
+        let machine_id = validate_path_segment(machine_id)?;
         let request = self
             .authorized(
                 reqwest::Method::POST,
@@ -330,7 +388,7 @@ impl CloudClient {
             log_http_failure(context, response).await;
             return Err(CloudError::Rejected);
         }
-        let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+        let body: Value = read_bounded_json(response, CloudError::Rejected).await?;
         let device = body.get("device").ok_or(CloudError::Rejected)?;
         let registration = DeviceRegistration {
             id: device
@@ -353,6 +411,7 @@ impl CloudClient {
         installation_id: &str,
         name: &str,
     ) -> Result<(), CloudError> {
+        let machine_id = validate_path_segment(machine_id)?;
         let request = self
             .authorized(
                 reqwest::Method::PATCH,
@@ -373,6 +432,8 @@ impl CloudClient {
         machine_id: &str,
         installation_id: &str,
     ) -> Result<(), CloudError> {
+        let machine_id = validate_path_segment(machine_id)?;
+        let installation_id = validate_path_segment(installation_id)?;
         let request = self
             .authorized(
                 reqwest::Method::DELETE,
@@ -396,7 +457,7 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     pub async fn batch(&self, device_id: &str, items: &[SyncObject]) -> Result<Value, CloudError> {
@@ -410,7 +471,7 @@ impl CloudClient {
             log_http_failure("sync batch", response).await;
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     async fn device_json(
@@ -429,7 +490,7 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     async fn device_get_json(&self, path: &str, device_id: &str) -> Result<Value, CloudError> {
@@ -441,7 +502,7 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     async fn device_empty(
@@ -509,6 +570,7 @@ impl CloudClient {
         backup_id: &str,
         items: &[Value],
     ) -> Result<Value, CloudError> {
+        let backup_id = validate_path_segment(backup_id)?;
         self.device_json(
             reqwest::Method::POST,
             &format!("/v1/sync/notes/backups/{backup_id}/items"),
@@ -524,6 +586,7 @@ impl CloudClient {
         backup_id: &str,
         inventory_hash: &str,
     ) -> Result<Value, CloudError> {
+        let backup_id = validate_path_segment(backup_id)?;
         self.device_json(
             reqwest::Method::POST,
             &format!("/v1/sync/notes/backups/{backup_id}/finalize"),
@@ -538,6 +601,7 @@ impl CloudClient {
         device_id: &str,
         backup_id: &str,
     ) -> Result<Value, CloudError> {
+        let backup_id = validate_path_segment(backup_id)?;
         self.device_get_json(
             &format!("/v1/sync/notes/activation-preview/{backup_id}"),
             device_id,
@@ -576,6 +640,7 @@ impl CloudClient {
         operation_id: &str,
         result: Value,
     ) -> Result<Value, CloudError> {
+        let operation_id = validate_path_segment(operation_id)?;
         self.device_json(
             reqwest::Method::POST,
             &format!("/v1/sync/notes/outbound/{operation_id}/result"),
@@ -590,6 +655,7 @@ impl CloudClient {
         device_id: &str,
         backup_id: &str,
     ) -> Result<Value, CloudError> {
+        let backup_id = validate_path_segment(backup_id)?;
         self.device_get_json(
             &format!("/v1/sync/notes/backups/{backup_id}/items"),
             device_id,
@@ -603,6 +669,7 @@ impl CloudClient {
         backup_id: &str,
         items: Value,
     ) -> Result<Value, CloudError> {
+        let backup_id = validate_path_segment(backup_id)?;
         self.device_json(
             reqwest::Method::POST,
             &format!("/v1/sync/notes/backups/{backup_id}/restore-results"),
@@ -718,7 +785,7 @@ impl CloudClient {
             .profile_store_response(device_id, operation_id, "complete", result)
             .await?;
         if response.status() == StatusCode::CONFLICT {
-            let body: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+            let body: Value = read_bounded_json(response, CloudError::Rejected).await?;
             let replaced = body.pointer("/details/code").and_then(Value::as_str)
                 == Some("PROFILE_STORE_LEASE_REPLACED");
             return Ok(json!({"leaseReplaced": replaced}));
@@ -729,7 +796,7 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     pub(crate) async fn renew_profile_store_installation(
@@ -763,6 +830,8 @@ impl CloudClient {
         action: &str,
         body: Value,
     ) -> Result<Response, CloudError> {
+        let operation_id = validate_path_segment(operation_id)?;
+        let action = validate_path_segment(action)?;
         let request = self
             .authorized(
                 reqwest::Method::POST,
@@ -780,6 +849,13 @@ impl CloudClient {
         path: &str,
         body: Value,
     ) -> Result<Value, CloudError> {
+        if path.is_empty()
+            || path
+                .split('/')
+                .any(|segment| validate_path_segment(segment).is_err())
+        {
+            return Err(CloudError::Rejected);
+        }
         let request = self
             .authorized(reqwest::Method::POST, &format!("/v1/sync/control/{path}"))
             .await?
@@ -798,10 +874,11 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        response.json().await.map_err(|_| CloudError::Rejected)
+        read_bounded_json(response, CloudError::Rejected).await
     }
 
     pub async fn revoke(&self, device_id: &str) -> Result<(), CloudError> {
+        let device_id = validate_path_segment(device_id)?;
         let request = self
             .authorized(
                 reqwest::Method::DELETE,

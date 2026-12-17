@@ -112,7 +112,7 @@ impl MachineManager {
         Ok(())
     }
 
-    pub(super) async fn stop_all_workers(&self) {
+    pub async fn stop_all_workers(&self) {
         let mut workers = self.worker_aborts.lock().await;
         for (_, handles) in workers.drain() {
             for handle in handles {
@@ -121,7 +121,10 @@ impl MachineManager {
         }
     }
 
-    fn known_engines(&self, engines: &HashMap<String, Arc<SyncEngine>>) -> Vec<Arc<SyncEngine>> {
+    pub(super) fn known_engines(
+        &self,
+        engines: &HashMap<String, Arc<SyncEngine>>,
+    ) -> Vec<Arc<SyncEngine>> {
         let mut result = vec![self.primary.clone()];
         for engine in engines.values() {
             if !result.iter().any(|known| Arc::ptr_eq(known, engine)) {
@@ -162,13 +165,17 @@ impl MachineManager {
         for engine in &engines {
             pauses.push(engine.pause_operations().await);
         }
+        let _ = self.registry.set_setting("account_reconcile_pending", "1");
         let authorized = self
             .primary
             .exchange_oauth_callback(authorization)
             .await
             .map_err(|error| error.to_string());
         drop(pauses);
-        authorized?;
+        if let Err(error) = authorized {
+            let _ = self.registry.remove_setting("account_reconcile_pending");
+            return Err(error);
+        }
         self.after_oauth_authorized_inner(initial_name).await?;
         Ok(true)
     }
@@ -187,20 +194,27 @@ impl MachineManager {
         for engine in &engines {
             pauses.push(engine.pause_operations().await);
         }
+        let _ = self.registry.set_setting("account_reconcile_pending", "1");
         let authorized = self
             .primary
             .poll_device_oauth_session()
             .await
             .map_err(|error| error.to_string());
         drop(pauses);
-        if authorized? {
-            match self.after_oauth_authorized_inner(initial_name).await {
+        match authorized {
+            Ok(true) => match self.after_oauth_authorized_inner(initial_name).await {
                 Ok(()) => Ok(true),
                 Err(_) if self.installation_approval_url().await.is_some() => Ok(false),
                 Err(error) => Err(error),
+            },
+            Ok(false) => {
+                let _ = self.registry.remove_setting("account_reconcile_pending");
+                Ok(false)
             }
-        } else {
-            Ok(false)
+            Err(error) => {
+                let _ = self.registry.remove_setting("account_reconcile_pending");
+                Err(error)
+            }
         }
     }
 
@@ -236,13 +250,30 @@ impl MachineManager {
             for engine in &engines {
                 pauses.push(engine.pause_operations().await);
             }
+            let _ = self.registry.set_setting("account_reconcile_pending", "1");
             let result = self
                 .primary
                 .headless_pairing()
                 .await
                 .map_err(|error| error.to_string());
             drop(pauses);
-            result?
+            match result {
+                Ok(value) => {
+                    if self
+                        .credentials
+                        .tokens()
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                    {
+                        let _ = self.registry.remove_setting("account_reconcile_pending");
+                    }
+                    value
+                }
+                Err(error) => {
+                    let _ = self.registry.remove_setting("account_reconcile_pending");
+                    return Err(error);
+                }
+            }
         };
         let connected = self
             .credentials
@@ -289,12 +320,16 @@ impl MachineManager {
             .machines()
             .map_err(|error| error.to_string())?;
         if previous.iter().any(|machine| {
-            // A locally reserved ID can exist after a failed create request.
-            // It has never been bound to an account and cannot prove that the
-            // user changed accounts during authorization.
-            machine.device_id.is_some() && !remote_ids.contains(machine.id.as_str())
+            // A locally reserved ID can exist after a failed create request
+            // (active == true && device_id.is_none()). Bound or previously
+            // detached machines absent from remote_ids prove an account change.
+            (machine.device_id.is_some() || !machine.active)
+                && !remote_ids.contains(machine.id.as_str())
         }) {
-            let engines: Vec<_> = self.engines.read().await.values().cloned().collect();
+            let engines = {
+                let map = self.engines.read().await;
+                self.known_engines(&map)
+            };
             for engine in engines {
                 engine
                     .clear_local_account_data()
@@ -306,6 +341,9 @@ impl MachineManager {
                 .map_err(|error| error.to_string())?;
             self.engines.write().await.clear();
             self.run_gates.write().await.clear();
+            for machine in previous.iter().filter(|machine| !machine.legacy_default) {
+                self.remove_extra_machine_files(&machine.id);
+            }
         } else {
             for machine in previous.iter().filter(|machine| machine.active) {
                 let device = self
@@ -341,6 +379,9 @@ impl MachineManager {
         }
         self.registry
             .remove_setting("reconnect_required_reason")
+            .map_err(|error| error.to_string())?;
+        self.registry
+            .remove_setting("account_reconcile_pending")
             .map_err(|error| error.to_string())?;
         Ok(())
     }

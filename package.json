@@ -1,7 +1,7 @@
 {
   "name": "@mybrewfolio/sync",
   "private": true,
-  "version": "0.6.14",
+  "version": "0.6.15",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
@@ -38,5 +38,10 @@
     "vite": "^7.3.8",
     "vitest": "^4.1.12",
     "ws": "^8.23.1"
+  },
+  "overrides": {
+    "vite-prerender-plugin": {
+      "node-html-parser": "9.0.22"
+    }
   }
 }

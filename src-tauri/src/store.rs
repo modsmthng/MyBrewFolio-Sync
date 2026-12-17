@@ -44,12 +44,55 @@ pub struct BridgeCompletion {
 }
 
 impl AppStore {
+    #[cfg(unix)]
+    fn restrict_sqlite_permissions(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o600);
+        let mut candidates = vec![path.to_path_buf()];
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        candidates.push(wal.into());
+        let mut shm = path.as_os_str().to_os_string();
+        shm.push("-shm");
+        candidates.push(shm.into());
+        for candidate in candidates {
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_file() {
+                    let _ = std::fs::set_permissions(&candidate, private.clone());
+                }
+            }
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| StoreError::InvalidCredentials)?;
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|_| StoreError::InvalidCredentials)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        #[cfg(unix)]
+        if std::fs::symlink_metadata(path).is_err() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path);
         }
         let connection = Connection::open(path)?;
-        connection.execute_batch("pragma journal_mode = wal;")?;
+        connection.execute_batch(
+            "pragma journal_mode = wal;
+             pragma secure_delete = on;
+             pragma temp_store = memory;",
+        )?;
+        #[cfg(unix)]
+        Self::restrict_sqlite_permissions(path);
         // Keep schema creation and the legacy-source backfill atomic. A restart
         // after interruption either sees the old store or the complete registry.
         connection.execute_batch(
@@ -527,8 +570,18 @@ impl AppStore {
                  delete from sync_failures;
                  delete from bridge_completions;
                  delete from control_completions;
-                 delete from settings where key not in ('machine_host', 'installation_id', 'hide_app_icon');",
+                 delete from settings where key not in ('machine_host', 'installation_id', 'hide_app_icon');
+                 pragma wal_checkpoint(truncate);
+                 vacuum;",
             )?;
+        Ok(())
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        self.connection
+            .lock()
+            .map_err(|_| StoreError::InvalidCredentials)?
+            .execute_batch("pragma wal_checkpoint(truncate);")?;
         Ok(())
     }
 }

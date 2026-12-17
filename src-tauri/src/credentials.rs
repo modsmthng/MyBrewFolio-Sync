@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Credential backends are deliberately separate from SQLite. Desktop builds
-//! use the operating-system keychain; headless builds require an explicit
-//! encryption key so a mounted Docker volume never contains readable tokens.
+//! use the operating-system keychain; headless builds encrypt credentials with
+//! a key from `MYBREWFOLIO_SYNC_CREDENTIAL_KEY_FILE` or a generated `state.key`
+//! in the data directory by default.
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -16,6 +19,8 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{model::OAuthTokens, store::StoreError};
 
@@ -51,7 +56,9 @@ impl KeyringCredentialStore {
 #[cfg(feature = "desktop")]
 impl CredentialStore for KeyringCredentialStore {
     fn save_tokens(&self, tokens: &OAuthTokens) -> Result<(), StoreError> {
-        let value = serde_json::to_string(tokens).map_err(|_| StoreError::InvalidCredentials)?;
+        let value = Zeroizing::new(
+            serde_json::to_string(tokens).map_err(|_| StoreError::InvalidCredentials)?,
+        );
         Self::entry()?
             .set_password(&value)
             .map_err(|_| StoreError::Keychain)
@@ -59,9 +66,12 @@ impl CredentialStore for KeyringCredentialStore {
 
     fn tokens(&self) -> Result<Option<OAuthTokens>, StoreError> {
         match Self::entry()?.get_password() {
-            Ok(value) => serde_json::from_str(&value)
-                .map(Some)
-                .map_err(|_| StoreError::InvalidCredentials),
+            Ok(value) => {
+                let value = Zeroizing::new(value);
+                serde_json::from_str(&value)
+                    .map(Some)
+                    .map_err(|_| StoreError::InvalidCredentials)
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(StoreError::Keychain),
         }
@@ -99,6 +109,7 @@ impl CredentialStore for KeyringCredentialStore {
 pub struct EncryptedFileCredentialStore {
     path: PathBuf,
     cipher: XChaCha20Poly1305,
+    lock: Mutex<()>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -107,34 +118,85 @@ struct CredentialEnvelope {
     pending_device_authorization: Option<String>,
 }
 
+#[cfg(unix)]
+fn open_private_new(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private_new(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(unix)]
+struct FileLockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl FileLockGuard {
+    fn acquire(path: &Path) -> Result<Self, StoreError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| StoreError::InvalidCredentials)?;
+        }
+        let lock_path = path.with_extension("lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|_| StoreError::InvalidCredentials)?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result != 0 {
+            return Err(StoreError::InvalidCredentials);
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 impl EncryptedFileCredentialStore {
     /// Generate a private key once. Never replace a missing key for existing credentials.
     pub fn initialize_key(data: &Path) -> Result<std::path::PathBuf, StoreError> {
-        use std::io::Write;
         let path = data.join("state.key");
-        if path.exists() {
+        if fs::symlink_metadata(&path).is_ok() {
             Self::from_key_file(data.join("credentials.enc"), &path)?;
             return Ok(path);
         }
-        if data.join("credentials.enc").exists() {
+        if fs::symlink_metadata(data.join("credentials.enc")).is_ok() {
             return Err(StoreError::InvalidCredentials);
         }
         fs::create_dir_all(data).map_err(|_| StoreError::InvalidCredentials)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let temporary = data.join(format!("state.{}.tmp", Uuid::new_v4()));
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *key);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = open_private_new(&temporary)?;
+            file.write_all(&*key)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::InvalidCredentials);
         }
-        match options.open(&path) {
-            Ok(mut file) => {
-                let mut key = [0u8; 32];
-                OsRng.fill_bytes(&mut key);
-                file.write_all(&key)
-                    .and_then(|_| file.sync_all())
-                    .map_err(|_| StoreError::InvalidCredentials)?;
-            }
+        let link_result = fs::hard_link(&temporary, &path);
+        let _ = fs::remove_file(&temporary);
+        match link_result {
+            Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(StoreError::InvalidCredentials),
         }
@@ -144,35 +206,80 @@ impl EncryptedFileCredentialStore {
 
     /// `key_path` contains either exactly 32 raw bytes or their base64 form.
     pub fn from_key_file(path: impl Into<PathBuf>, key_path: &Path) -> Result<Self, StoreError> {
-        let bytes = fs::read(key_path).map_err(|_| StoreError::InvalidCredentials)?;
-        let trimmed = String::from_utf8_lossy(&bytes).trim().as_bytes().to_vec();
-        let key = if bytes.len() == 32 {
-            bytes
-        } else {
-            STANDARD
-                .decode(trimmed)
-                .map_err(|_| StoreError::InvalidCredentials)?
-        };
-        let key: [u8; 32] = key.try_into().map_err(|_| StoreError::InvalidCredentials)?;
-        Ok(Self {
-            path: path.into(),
-            cipher: XChaCha20Poly1305::new((&key).into()),
-        })
-    }
-
-    fn write_private(&self, bytes: &[u8]) -> Result<(), StoreError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|_| StoreError::InvalidCredentials)?;
+        let metadata =
+            fs::symlink_metadata(key_path).map_err(|_| StoreError::InvalidCredentials)?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(StoreError::InvalidCredentials);
         }
-        let temporary = self.path.with_extension("enc.tmp");
-        fs::write(&temporary, bytes).map_err(|_| StoreError::InvalidCredentials)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|_| StoreError::InvalidCredentials)?;
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "Warning: credential key file has overly permissive permissions ({:o}); restrict it to 0600.",
+                    mode & 0o777
+                );
+            }
         }
-        fs::rename(temporary, &self.path).map_err(|_| StoreError::InvalidCredentials)
+        let bytes = Zeroizing::new(fs::read(key_path).map_err(|_| StoreError::InvalidCredentials)?);
+        let key_vec = if bytes.len() == 32 {
+            Zeroizing::new(bytes.as_slice().to_vec())
+        } else {
+            let trimmed =
+                Zeroizing::new(String::from_utf8_lossy(&bytes).trim().as_bytes().to_vec());
+            Zeroizing::new(
+                STANDARD
+                    .decode(trimmed.as_slice())
+                    .map_err(|_| StoreError::InvalidCredentials)?,
+            )
+        };
+        let key = Zeroizing::new(
+            <[u8; 32]>::try_from(key_vec.as_slice()).map_err(|_| StoreError::InvalidCredentials)?,
+        );
+        Ok(Self {
+            path: path.into(),
+            cipher: XChaCha20Poly1305::new((&*key).into()),
+            lock: Mutex::new(()),
+        })
+    }
+
+    fn with_lock<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| StoreError::InvalidCredentials)?;
+        #[cfg(unix)]
+        let _file_lock = FileLockGuard::acquire(&self.path)?;
+        action()
+    }
+
+    fn write_private(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|_| StoreError::InvalidCredentials)?;
+        let temporary = parent.join(format!("credentials.{}.tmp", Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = open_private_new(&temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::InvalidCredentials);
+        }
+        if fs::rename(&temporary, &self.path).is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::InvalidCredentials);
+        }
+        Ok(())
     }
 
     fn read_envelope(&self) -> Result<CredentialEnvelope, StoreError> {
@@ -187,20 +294,23 @@ impl EncryptedFileCredentialStore {
             return Err(StoreError::InvalidCredentials);
         }
         let (nonce, ciphertext) = bytes.split_at(24);
-        let plaintext = self
-            .cipher
-            .decrypt(XNonce::from_slice(nonce), ciphertext)
-            .map_err(|_| StoreError::InvalidCredentials)?;
+        let plaintext = Zeroizing::new(
+            self.cipher
+                .decrypt(XNonce::from_slice(nonce), ciphertext)
+                .map_err(|_| StoreError::InvalidCredentials)?,
+        );
         serde_json::from_slice(&plaintext).map_err(|_| StoreError::InvalidCredentials)
     }
 
     fn write_envelope(&self, envelope: &CredentialEnvelope) -> Result<(), StoreError> {
-        let plaintext = serde_json::to_vec(envelope).map_err(|_| StoreError::InvalidCredentials)?;
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(envelope).map_err(|_| StoreError::InvalidCredentials)?,
+        );
         let mut nonce = [0_u8; 24];
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), plaintext.as_ref())
+            .encrypt(XNonce::from_slice(&nonce), plaintext.as_slice())
             .map_err(|_| StoreError::InvalidCredentials)?;
         let mut encoded = nonce.to_vec();
         encoded.extend(ciphertext);
@@ -210,35 +320,43 @@ impl EncryptedFileCredentialStore {
 
 impl CredentialStore for EncryptedFileCredentialStore {
     fn save_tokens(&self, tokens: &OAuthTokens) -> Result<(), StoreError> {
-        let mut envelope = self.read_envelope()?;
-        envelope.tokens = Some(tokens.clone());
-        self.write_envelope(&envelope)
+        self.with_lock(|| {
+            let mut envelope = self.read_envelope()?;
+            envelope.tokens = Some(tokens.clone());
+            self.write_envelope(&envelope)
+        })
     }
 
     fn tokens(&self) -> Result<Option<OAuthTokens>, StoreError> {
-        Ok(self.read_envelope()?.tokens)
+        self.with_lock(|| Ok(self.read_envelope()?.tokens))
     }
 
     fn delete_tokens(&self) -> Result<(), StoreError> {
-        let mut envelope = self.read_envelope()?;
-        envelope.tokens = None;
-        self.write_envelope(&envelope)
+        self.with_lock(|| {
+            let mut envelope = self.read_envelope()?;
+            envelope.tokens = None;
+            self.write_envelope(&envelope)
+        })
     }
 
     fn save_pending_device_authorization(&self, value: &str) -> Result<(), StoreError> {
-        let mut envelope = self.read_envelope()?;
-        envelope.pending_device_authorization = Some(value.to_string());
-        self.write_envelope(&envelope)
+        self.with_lock(|| {
+            let mut envelope = self.read_envelope()?;
+            envelope.pending_device_authorization = Some(value.to_string());
+            self.write_envelope(&envelope)
+        })
     }
 
     fn pending_device_authorization(&self) -> Result<Option<String>, StoreError> {
-        Ok(self.read_envelope()?.pending_device_authorization)
+        self.with_lock(|| Ok(self.read_envelope()?.pending_device_authorization))
     }
 
     fn delete_pending_device_authorization(&self) -> Result<(), StoreError> {
-        let mut envelope = self.read_envelope()?;
-        envelope.pending_device_authorization = None;
-        self.write_envelope(&envelope)
+        self.with_lock(|| {
+            let mut envelope = self.read_envelope()?;
+            envelope.pending_device_authorization = None;
+            self.write_envelope(&envelope)
+        })
     }
 }
 

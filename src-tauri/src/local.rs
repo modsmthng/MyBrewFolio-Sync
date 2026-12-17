@@ -14,7 +14,11 @@ use tokio::{
     sync::mpsc::Sender,
     time::{timeout_at, Instant},
 };
-use tokio_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+    client_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -25,6 +29,11 @@ use crate::{
 
 const BREW_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const WEBSOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const WEBSOCKET_MESSAGE_LIMIT: usize = 1024 * 1024;
+const MAX_BREW_STATUS_FRAMES: usize = 64;
+const MAX_WS_REQUEST_FRAMES: usize = 256;
+const MAX_PROFILES: usize = 512;
+const MAX_PROFILES_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const HISTORY_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const SETTINGS_BODY_LIMIT: usize = 256 * 1024;
 
@@ -129,7 +138,15 @@ async fn read_bounded_body(
 
 fn private_address(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        IpAddr::V4(ip) => {
+            #[cfg(feature = "headless-web")]
+            if ip == std::net::Ipv4Addr::new(172, 30, 32, 2) {
+                return false;
+            }
+            // Reject IPv4 link-local (169.254.0.0/16, including cloud metadata
+            // services 169.254.169.254 / 169.254.170.2).
+            ip.is_private() || ip.is_loopback()
+        }
         IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
     }
 }
@@ -265,19 +282,21 @@ impl GaggiMateClient {
             .to_socket_addrs()
             .map_err(|_| LocalError::Unreachable)?
             .collect::<Vec<_>>();
+        let is_hostname = target.host.parse::<IpAddr>().is_err();
         if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| !private_address(address.ip()))
+            || addresses.iter().any(|address| {
+                !private_address(address.ip()) || (is_hostname && address.ip().is_loopback())
+            })
         {
             return Err(LocalError::InvalidHost);
         }
         let socket_address = addresses[0];
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20));
-        if target.host.parse::<IpAddr>().is_err() {
+        if is_hostname {
             // Pin the already validated private result. This prevents a later
             // DNS or hosts-file change from redirecting the HTTP request to a
             // public address during the same Sync cycle.
@@ -594,9 +613,12 @@ impl GaggiMateClient {
         let stream = TcpStream::connect(self.socket_address)
             .await
             .map_err(|_| LocalError::Unreachable)?;
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(WEBSOCKET_MESSAGE_LIMIT);
+        config.max_frame_size = Some(WEBSOCKET_MESSAGE_LIMIT);
         // Use the original local hostname in the WebSocket handshake while
         // connecting to the validated, pinned private socket address.
-        let (socket, _) = client_async(url.as_str(), stream)
+        let (socket, _) = client_async_with_config(url.as_str(), stream, Some(config))
             .await
             .map_err(|_| LocalError::Unreachable)?;
         Ok(socket)
@@ -609,17 +631,23 @@ impl GaggiMateClient {
             .ok()?
             .ok()?;
         let brewing = timeout_at(deadline, async {
+            let mut frames = 0usize;
             while let Some(Ok(message)) = socket.next().await {
+                frames += 1;
+                if frames > MAX_BREW_STATUS_FRAMES {
+                    break;
+                }
                 match message {
-                    Message::Text(text) if text.len() <= 1024 * 1024 => {
+                    Message::Text(text) if text.len() <= WEBSOCKET_MESSAGE_LIMIT => {
                         if let Ok(value) = serde_json::from_str(&text) {
                             if let Some(brewing) = brewing_from_status(&value) {
                                 return Some(brewing);
                             }
                         }
                     }
-                    Message::Close(_) => break,
-                    _ => {}
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Close(_) | Message::Text(_) | Message::Binary(_) => break,
+                    Message::Frame(_) => break,
                 }
             }
             None
@@ -658,10 +686,15 @@ impl GaggiMateClient {
         .map_err(|_| LocalError::Unreachable)?;
         let expected = format!("res:{}", request_type.trim_start_matches("req:"));
         let response = timeout_at(deadline, async {
+            let mut frames = 0usize;
             while let Some(message) = socket.next().await {
+                frames += 1;
+                if frames > MAX_WS_REQUEST_FRAMES {
+                    return Err(LocalError::InvalidData);
+                }
                 let message = message.map_err(|_| LocalError::Unreachable)?;
                 let text = message.into_text().map_err(|_| LocalError::InvalidData)?;
-                if text.len() > 1024 * 1024 {
+                if text.len() > WEBSOCKET_MESSAGE_LIMIT {
                     return Err(LocalError::InvalidData);
                 }
                 let value: Value =
@@ -693,11 +726,16 @@ impl GaggiMateClient {
             .get("profiles")
             .and_then(Value::as_array)
             .ok_or(LocalError::InvalidProfileList)?;
+        if profiles.len() > MAX_PROFILES {
+            return Err(LocalError::InvalidProfileList);
+        }
         let mut result = Vec::with_capacity(profiles.len());
+        let mut total_bytes = 0usize;
         for profile in profiles {
             let id = profile
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 128)
                 .ok_or(LocalError::InvalidProfileList)?
                 .to_string();
             let loaded = self
@@ -705,14 +743,48 @@ impl GaggiMateClient {
                 .await
                 .map_err(|error| error.with_context(LocalError::InvalidProfile(id.clone())))
                 .and_then(|value| {
-                    value
+                    let loaded_profile = value
                         .get("profile")
+                        .filter(|entry| entry.is_object())
                         .cloned()
-                        .ok_or_else(|| LocalError::InvalidProfile(id.clone()))
+                        .ok_or_else(|| LocalError::InvalidProfile(id.clone()))?;
+                    let size = serde_json::to_vec(&loaded_profile)
+                        .map(|bytes| bytes.len())
+                        .unwrap_or(usize::MAX);
+                    total_bytes = total_bytes.saturating_add(size);
+                    if total_bytes > MAX_PROFILES_TOTAL_BYTES {
+                        return Err(LocalError::InvalidProfile(id.clone()));
+                    }
+                    Ok(loaded_profile)
                 });
             result.push((id, loaded));
         }
         Ok(result)
+    }
+
+    pub async fn profile_ids(&self) -> Result<Vec<String>, LocalError> {
+        let listing = self
+            .websocket_request("req:profiles:list", json!({ "minimal": true }))
+            .await
+            .map_err(|error| error.with_context(LocalError::InvalidProfileList))?;
+        let profiles = listing
+            .get("profiles")
+            .and_then(Value::as_array)
+            .ok_or(LocalError::InvalidProfileList)?;
+        if profiles.len() > MAX_PROFILES {
+            return Err(LocalError::InvalidProfileList);
+        }
+        profiles
+            .iter()
+            .map(|profile| {
+                profile
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty() && id.len() <= 128)
+                    .map(str::to_string)
+                    .ok_or(LocalError::InvalidProfileList)
+            })
+            .collect()
     }
 
     pub async fn profile_inventory(&self) -> Result<Vec<Value>, LocalError> {
@@ -724,6 +796,9 @@ impl GaggiMateClient {
             .get("profiles")
             .and_then(Value::as_array)
             .ok_or(LocalError::InvalidProfileList)?;
+        if profiles.len() > MAX_PROFILES {
+            return Err(LocalError::InvalidProfileList);
+        }
         profiles
             .iter()
             .map(|profile| {

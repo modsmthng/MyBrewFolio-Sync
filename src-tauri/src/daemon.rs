@@ -222,8 +222,19 @@ struct ControlResponse {
     error: Option<String>,
 }
 
+const MAX_CONTROL_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTROL_JSON_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTROL_CONCURRENCY: usize = 16;
+
 fn json_file(path: Option<String>) -> Result<serde_json::Value, String> {
     let path = path.ok_or_else(|| "a JSON file path is required".to_string())?;
+    let meta = fs::metadata(&path).map_err(|error| error.to_string())?;
+    if !meta.is_file() {
+        return Err("JSON input must be a regular file".into());
+    }
+    if meta.len() > MAX_CONTROL_JSON_FILE_BYTES {
+        return Err("JSON file exceeds the maximum allowed size".into());
+    }
     let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
     serde_json::from_str(&contents).map_err(|error| format!("invalid JSON: {error}"))
 }
@@ -676,9 +687,30 @@ async fn serve_control(engine: Arc<SyncEngine>, socket: PathBuf) -> Result<(), S
 }
 
 #[cfg(unix)]
-async fn serve_control_multi(manager: Arc<MachineManager>, socket: PathBuf) -> Result<(), String> {
+fn acquire_daemon_lock(data: &std::path::Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock_path = data.join(".daemon.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|error| format!("cannot open daemon lock file: {error}"))?;
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if locked != 0 {
+        return Err("another MyBrewFolio Sync daemon is already running".into());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+async fn bind_control_socket(socket: &PathBuf) -> Result<UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
     if socket.exists() {
-        if UnixStream::connect(&socket).await.is_ok() {
+        if UnixStream::connect(socket).await.is_ok() {
             return Err("another MyBrewFolio Sync daemon is already running".into());
         }
         let stale_socket = socket.clone();
@@ -687,44 +719,110 @@ async fn serve_control_multi(manager: Arc<MachineManager>, socket: PathBuf) -> R
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
     }
-    let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+    let listener = UnixListener::bind(socket).map_err(|error| error.to_string())?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+async fn serve_control_listener(
+    manager: Arc<MachineManager>,
+    listener: UnixListener,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONCURRENCY));
     loop {
-        let (mut stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+        let (mut stream, _) = tokio::select! {
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => accepted.map_err(|error| error.to_string())?,
+        };
+        let peer_uid = match stream.peer_cred() {
+            Ok(cred) => cred.uid(),
+            Err(_) => continue,
+        };
+        let euid = unsafe { libc::geteuid() };
+        if peer_uid != euid && peer_uid != 0 {
+            continue;
+        }
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
         let manager = manager.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut input = Vec::new();
-            let _ = stream.read_to_end(&mut input).await;
-            let response = match serde_json::from_slice::<ControlRequest>(&input) {
-                Ok(request) if request.command != "daemon" => {
-                    match execute_control_multi(&manager, request).await {
-                        Ok(value) => ControlResponse {
-                            ok: true,
-                            value: Some(value),
-                            error: None,
-                        },
-                        Err(error) => ControlResponse {
-                            ok: false,
-                            value: None,
-                            error: Some(error),
-                        },
-                    }
+            let read_result = tokio::time::timeout(
+                Duration::from_secs(10),
+                (&mut stream)
+                    .take(MAX_CONTROL_MESSAGE_BYTES + 1)
+                    .read_to_end(&mut input),
+            )
+            .await;
+            let response = if read_result.is_err() || input.len() as u64 > MAX_CONTROL_MESSAGE_BYTES
+            {
+                ControlResponse {
+                    ok: false,
+                    value: None,
+                    error: Some("local control request exceeded limits".into()),
                 }
-                Ok(_) => ControlResponse {
-                    ok: false,
-                    value: None,
-                    error: Some("daemon cannot be nested".into()),
-                },
-                Err(_) => ControlResponse {
-                    ok: false,
-                    value: None,
-                    error: Some("invalid local control request".into()),
-                },
+            } else {
+                match serde_json::from_slice::<ControlRequest>(&input) {
+                    Ok(request) if request.command != "daemon" => {
+                        match execute_control_multi(&manager, request).await {
+                            Ok(value) => ControlResponse {
+                                ok: true,
+                                value: Some(value),
+                                error: None,
+                            },
+                            Err(error) => ControlResponse {
+                                ok: false,
+                                value: None,
+                                error: Some(error),
+                            },
+                        }
+                    }
+                    Ok(_) => ControlResponse {
+                        ok: false,
+                        value: None,
+                        error: Some("daemon cannot be nested".into()),
+                    },
+                    Err(_) => ControlResponse {
+                        ok: false,
+                        value: None,
+                        error: Some("invalid local control request".into()),
+                    },
+                }
             };
             let _ = stream
                 .write_all(&serde_json::to_vec(&response).expect("control JSON"))
                 .await;
         });
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+async fn serve_control_multi(manager: Arc<MachineManager>, socket: PathBuf) -> Result<(), String> {
+    let listener = bind_control_socket(&socket).await?;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_control_listener(manager, listener, rx).await
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(unix)]
@@ -809,6 +907,10 @@ async fn proxy_active_daemon(socket: &PathBuf, command: &str, args: &[String]) -
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     let all_args: Vec<String> = env::args().skip(1).collect();
     if is_help_request(&all_args) {
         println!("{}", help_text(&all_args));
@@ -836,6 +938,11 @@ async fn main() -> ExitCode {
         if let Some(exit_code) = proxy_active_daemon(&socket, command, args).await {
             return exit_code;
         }
+        #[cfg(unix)]
+        if command == "health" {
+            eprintln!("MyBrewFolio Sync daemon is not running");
+            return ExitCode::from(1);
+        }
     }
     let manager = match open_manager().await {
         Ok(engine) => engine,
@@ -844,33 +951,90 @@ async fn main() -> ExitCode {
             return ExitCode::from(78);
         }
     };
-    #[cfg(feature = "headless-web")]
-    if home_assistant {
-        let (setup, snapshot) = tokio::sync::watch::channel(json!({"state": "starting"}));
-        let listener = match tokio::net::TcpListener::bind("0.0.0.0:8099").await {
-            Ok(listener) => listener,
+    if command == "daemon" {
+        #[cfg(unix)]
+        let _daemon_lock = match acquire_daemon_lock(&data_dir()) {
+            Ok(lock) => lock,
             Err(error) => {
-                daemon_error(&format!("Cannot start Home Assistant ingress: {error}"));
-                return ExitCode::from(78);
+                daemon_error(&error);
+                return ExitCode::from(75);
             }
         };
-        let root = env::var_os("MYBREWFOLIO_SYNC_WEB_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/usr/share/mybrewfolio-sync/web"));
-        if !root.join("index.html").is_file() {
-            daemon_error("Home Assistant web assets are missing");
-            return ExitCode::from(78);
-        }
-        tokio::select! {
-            _ = runtime::run_daemon_with_setup(manager.clone(), socket, None, setup) => unreachable!(),
-            result = web::serve(listener, manager, snapshot, root) => {
-                daemon_error(&format!("Home Assistant ingress stopped: {result:?}"));
-                return ExitCode::from(1);
+        #[cfg(unix)]
+        let control_listener = match bind_control_socket(&socket).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                daemon_error(&format!("Cannot bind control socket: {error}"));
+                return ExitCode::from(75);
             }
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let signal_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = signal_tx.send(true);
+        });
+        #[cfg(feature = "headless-web")]
+        if home_assistant {
+            let (setup, snapshot) = tokio::sync::watch::channel(json!({"state": "starting"}));
+            let listener = match tokio::net::TcpListener::bind("0.0.0.0:8099").await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = fs::remove_file(&socket);
+                    daemon_error(&format!("Cannot start Home Assistant ingress: {error}"));
+                    return ExitCode::from(78);
+                }
+            };
+            let root = env::var_os("MYBREWFOLIO_SYNC_WEB_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/share/mybrewfolio-sync/web"));
+            if !root.join("index.html").is_file() {
+                let _ = fs::remove_file(&socket);
+                daemon_error("Home Assistant web assets are missing");
+                return ExitCode::from(78);
+            }
+            let mut web_shutdown = shutdown_rx.clone();
+            let web_future = web::serve(listener, manager.clone(), snapshot, root, async move {
+                let _ = web_shutdown.wait_for(|shutting_down| *shutting_down).await;
+            });
+            let daemon_future = runtime::run_daemon_with_setup(
+                manager.clone(),
+                #[cfg(unix)]
+                control_listener,
+                socket.clone(),
+                None,
+                setup,
+                shutdown_rx.clone(),
+            );
+            let exit_code = tokio::select! {
+                _ = daemon_future => ExitCode::SUCCESS,
+                result = web_future => {
+                    let _ = shutdown_tx.send(true);
+                    if let Err(error) = result {
+                        daemon_error(&format!("Home Assistant ingress stopped: {error}"));
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+            };
+            manager.stop_all_workers().await;
+            manager.checkpoint_all_wals().await;
+            let _ = fs::remove_file(&socket);
+            return exit_code;
         }
-    }
-    if command == "daemon" {
-        runtime::run_daemon(manager, socket).await;
+        runtime::run_daemon(
+            manager.clone(),
+            #[cfg(unix)]
+            control_listener,
+            socket.clone(),
+            shutdown_rx,
+        )
+        .await;
+        manager.stop_all_workers().await;
+        manager.checkpoint_all_wals().await;
+        let _ = fs::remove_file(&socket);
+        return ExitCode::SUCCESS;
     }
     match execute_multi(&manager, command, args.to_vec()).await {
         Ok(value) => {

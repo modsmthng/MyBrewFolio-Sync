@@ -26,18 +26,15 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
-          cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - run: npm ci
 
@@ -96,14 +93,14 @@ jobs:
           $parts = $env:REQUESTED_VERSION.Split('.')
           $packageVersion = "$($parts[0]).$($parts[1]).$($parts[2]).0"
 
-          cargo build --manifest-path src-tauri/Cargo.toml --release `
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release `
             --features tauri/custom-protocol `
             --bin mybrewfolio-sync `
             --bin mybrewfolio-sync-startup
           if ($LASTEXITCODE -ne 0) {
             throw 'The Store build failed to compile the application binary'
           }
-          $cfgOutput = & cargo rustc --manifest-path src-tauri/Cargo.toml --release `
+          $cfgOutput = & cargo rustc --locked --manifest-path src-tauri/Cargo.toml --release `
             --features tauri/custom-protocol --bin mybrewfolio-sync -- --print cfg
           if ($LASTEXITCODE -ne 0) {
             throw 'The Store build could not verify its Tauri build mode'

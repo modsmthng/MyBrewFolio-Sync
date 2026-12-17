@@ -323,7 +323,7 @@ fn parse_samples(layout: SampleLayout<'_>, sample_count: usize) -> Result<Vec<Va
         if layout.version >= 5 {
             let (number, name) = phase_at(sample_index, layout.transitions);
             sample.insert("phaseNumber".into(), json!(number));
-            sample.insert("phaseDisplayNumber".into(), json!(number + 1));
+            sample.insert("phaseDisplayNumber".into(), json!(u16::from(number) + 1));
             sample.insert("phaseName".into(), json!(name));
         }
         samples.push(Value::Object(sample));

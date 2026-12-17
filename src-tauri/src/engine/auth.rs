@@ -20,6 +20,11 @@ pub(crate) struct ClaimedDesktopOAuth {
 }
 
 impl SyncEngine {
+    pub(crate) async fn clear_pending_oauth(&self) {
+        self.pending_oauth.lock().await.take();
+        self.cloud.clear_installation_approval().await;
+    }
+
     pub async fn begin_oauth(&self) -> Result<url::Url, EngineError> {
         self.cloud.clear_installation_approval().await;
         let (url, pending) = self.cloud.authorization()?;
@@ -128,6 +133,8 @@ impl SyncEngine {
             .is_some()
         {
             self.credentials.delete_pending_device_authorization()?;
+            let _ = self.store.remove_setting("device_auth_url");
+            let _ = self.store.remove_setting("device_auth_expires");
             if register_device {
                 self.register_connected_device().await?;
             }

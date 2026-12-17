@@ -5,10 +5,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
-use super::{CloudClient, CloudError};
+use super::{read_bounded_json, CloudClient, CloudError};
 
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub(super) struct InstallationApproval {
     installation_id: String,
+    #[zeroize(skip)]
     browser_url: Url,
     token: String,
 }
@@ -73,7 +75,7 @@ impl CloudClient {
         if !response.status().is_success() {
             return Err(CloudError::Rejected);
         }
-        let approval: ApprovalStart = response.json().await.map_err(|_| CloudError::Rejected)?;
+        let approval: ApprovalStart = read_bounded_json(response, CloudError::Rejected).await?;
         if approval.token.len() != 64
             || !approval.token.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -106,7 +108,7 @@ impl CloudClient {
                 *pending = None;
             } else if response.status().is_success() {
                 let status: ApprovalStatus =
-                    response.json().await.map_err(|_| CloudError::Rejected)?;
+                    read_bounded_json(response, CloudError::Rejected).await?;
                 if !status.approved {
                     return Err(CloudError::InstallationApprovalRequired);
                 }
@@ -126,7 +128,7 @@ impl CloudClient {
             super::log_http_failure("installation registration", response).await;
             return Err(CloudError::Rejected);
         }
-        let error: Value = response.json().await.map_err(|_| CloudError::Rejected)?;
+        let error: Value = read_bounded_json(response, CloudError::Rejected).await?;
         match error.pointer("/details/code").and_then(Value::as_str) {
             Some("SYNC_INSTALLATION_REVOKED") => {
                 *pending = None;

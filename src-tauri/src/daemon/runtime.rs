@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #[cfg(unix)]
-use super::serve_control_multi;
+use super::serve_control_listener;
 use super::{
     daemon_error, first_sync_notice_due, should_log_sync_error, sync_attempt_message,
     sync_issue_message, MachineManager, MachineSyncError, SyncEngine,
@@ -14,6 +14,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::{sync::watch, task::JoinHandle};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,12 +205,16 @@ fn start_pairing_worker(
 }
 
 #[cfg(unix)]
-fn start_control_socket(manager: Arc<MachineManager>, socket: PathBuf) {
+fn start_control_socket(
+    manager: Arc<MachineManager>,
+    listener: UnixListener,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(error) = serve_control_multi(manager, socket).await {
+        if let Err(error) = serve_control_listener(manager, listener, shutdown).await {
             daemon_error(&format!("Control socket error: {error}"));
         }
-    });
+    })
 }
 
 async fn spawn_machine_workers(
@@ -268,24 +274,39 @@ async fn spawn_machine_workers(
     }
 }
 
-pub(super) async fn run_daemon(manager: Arc<MachineManager>, socket: PathBuf) -> ! {
+pub(super) async fn run_daemon(
+    manager: Arc<MachineManager>,
+    #[cfg(unix)] control_listener: UnixListener,
+    socket: PathBuf,
+    shutdown: watch::Receiver<bool>,
+) {
     let (setup, _) = watch::channel(json!({"state": "starting"}));
-    run_daemon_with_setup(manager, socket, Some("GaggiMate".into()), setup).await
+    run_daemon_with_setup(
+        manager,
+        #[cfg(unix)]
+        control_listener,
+        socket,
+        Some("GaggiMate".into()),
+        setup,
+        shutdown,
+    )
+    .await
 }
 
 pub(super) async fn run_daemon_with_setup(
     manager: Arc<MachineManager>,
+    #[cfg(unix)] control_listener: UnixListener,
     socket: PathBuf,
     initial_name: Option<String>,
     setup: watch::Sender<Value>,
-) -> ! {
+    mut shutdown: watch::Receiver<bool>,
+) {
     start_pairing_worker(manager.clone(), initial_name, setup);
     #[cfg(unix)]
-    start_control_socket(manager.clone(), socket);
-    #[cfg(not(unix))]
+    let control_task = start_control_socket(manager.clone(), control_listener, shutdown.clone());
     let _ = socket;
     let mut workers = HashMap::new();
-    loop {
+    while !*shutdown.borrow() {
         let active = manager.active_engines().await;
         let active_ids = active.iter().map(|(id, _)| id.clone()).collect();
         retain_active_workers(&mut workers, &active_ids);
@@ -299,8 +320,15 @@ pub(super) async fn run_daemon_with_setup(
         let _ = manager.flush_pending_detaches().await;
         let _ = manager.list_account_machines().await;
         let _ = manager.reconcile_auth_loss().await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
     }
+    let empty = HashSet::new();
+    retain_active_workers(&mut workers, &empty);
+    #[cfg(unix)]
+    control_task.abort();
 }
 
 #[cfg(test)]

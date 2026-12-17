@@ -425,203 +425,6 @@ async fn sync_now(
 }
 
 #[tauri::command]
-async fn configure_sync(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    reuse_matching: bool,
-    machine_id: Option<String>,
-) -> Result<(), String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .configure_sync(reuse_matching)
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    let result = manager.sync_selected(machine_id.as_deref()).await;
-    emit_status(&app, &engine).await;
-    result
-}
-
-#[tauri::command]
-async fn retry_failed_items(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<(), String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .retry_failures()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    let result = manager.sync_selected(machine_id.as_deref()).await;
-    emit_status(&app, &engine).await;
-    result
-}
-
-#[tauri::command]
-async fn dismiss_notes_sync_intro(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<(), String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .dismiss_notes_sync_intro()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn begin_two_way_notes_activation(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    let result = engine
-        .begin_two_way_notes_activation()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(result)
-}
-
-#[tauri::command]
-async fn activate_two_way_notes(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    backup_id: String,
-    decisions: serde_json::Value,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    let result = engine
-        .activate_two_way_notes(&backup_id, decisions)
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(result)
-}
-
-#[tauri::command]
-async fn disable_two_way_notes(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<(), String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .disable_two_way_notes()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn create_latest_notes_backup(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<String, String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    let result = engine
-        .create_latest_notes_backup()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(result)
-}
-
-#[tauri::command]
-async fn preview_notes_restore(
-    manager: State<'_, Arc<MachineManager>>,
-    backup_id: String,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let _account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .preview_notes_restore(&backup_id)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-async fn restore_notes_backup(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    backup_id: String,
-    source_keys: Vec<String>,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    let result = engine
-        .restore_notes_backup(&backup_id, &source_keys)
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    emit_status(&app, &engine).await;
-    Ok(result)
-}
-
-#[tauri::command]
-async fn preview_complete_resync(
-    manager: State<'_, Arc<MachineManager>>,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let _account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    engine
-        .resync_preview()
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-async fn apply_complete_resync(
-    app: tauri::AppHandle,
-    manager: State<'_, Arc<MachineManager>>,
-    decisions: serde_json::Value,
-    machine_id: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let account = manager.account_operation().await;
-    let engine = manager.selected_engine(machine_id.as_deref()).await?;
-    let applied = engine
-        .apply_resync(decisions)
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(account);
-    let follow_up_error = manager
-        .sync_selected(machine_id.as_deref())
-        .await
-        .err()
-        .map(|error| error.to_string());
-    emit_status(&app, &engine).await;
-    let mut result = applied;
-    if let (Some(object), Some(error)) = (result.as_object_mut(), follow_up_error) {
-        object.insert("followUpError".into(), serde_json::Value::String(error));
-    }
-    Ok(result)
-}
-
-#[tauri::command]
 async fn disconnect_account(
     app: tauri::AppHandle,
     manager: State<'_, Arc<MachineManager>>,
@@ -692,6 +495,7 @@ fn initialize_application(
     startup_diagnostics.reset(&app.package_info().version.to_string());
     app.manage(startup_diagnostics.clone());
     let store = Arc::new(AppStore::open(&data_dir.join("sync.sqlite"))?);
+    updates::clear_completed_restart_version(&store, &app.package_info().version.to_string());
     app.manage(store.clone());
     app.manage(Arc::new(UpdateRestartState::default()));
     app.manage(ReconnectPromptState::default());
@@ -832,11 +636,16 @@ fn build_application(launch_in_background: bool) -> tauri::App {
             show_main_window(app);
         }));
     }
-    let mut updater = tauri_plugin_updater::Builder::new();
-    if let Some(public_key) =
-        option_env!("MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY").filter(|value| !value.trim().is_empty())
-    {
-        updater = updater.pubkey(public_key);
+    if !store_managed_updates() {
+        if let Some(public_key) = option_env!("MYBREWFOLIO_SYNC_UPDATER_PUBLIC_KEY")
+            .filter(|value| !value.trim().is_empty())
+        {
+            builder = builder.plugin(
+                tauri_plugin_updater::Builder::new()
+                    .pubkey(public_key)
+                    .build(),
+            );
+        }
     }
     let autostart = {
         let builder = tauri_plugin_autostart::Builder::new().arg("--autostart");
@@ -847,7 +656,6 @@ fn build_application(launch_in_background: bool) -> tauri::App {
     builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(updater.build())
         .plugin(autostart)
         .setup(move |app| setup_application(app, launch_in_background))
         .invoke_handler(tauri::generate_handler![
@@ -866,17 +674,6 @@ fn build_application(launch_in_background: bool) -> tauri::App {
             begin_oauth,
             complete_oauth,
             sync_now,
-            configure_sync,
-            retry_failed_items,
-            dismiss_notes_sync_intro,
-            begin_two_way_notes_activation,
-            activate_two_way_notes,
-            disable_two_way_notes,
-            create_latest_notes_backup,
-            preview_notes_restore,
-            restore_notes_backup,
-            preview_complete_resync,
-            apply_complete_resync,
             disconnect_account,
             open_mybrewfolio_page,
             updates::get_update_status,

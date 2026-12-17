@@ -34,6 +34,9 @@ fn fixture() -> (WebState, tempfile::TempDir) {
             setup,
             root: directory.path().into(),
             csrf: "private-csrf".into(),
+            request_slots: Arc::new(tokio::sync::Semaphore::new(
+                super::MAX_CONCURRENT_INGRESS_REQUESTS,
+            )),
         },
         directory,
     )

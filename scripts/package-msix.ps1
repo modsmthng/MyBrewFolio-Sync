@@ -10,8 +10,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($IdentityName -notmatch '^[A-Za-z0-9.-]{3,50}$') {
+  throw "Invalid MSIX identity name: $IdentityName"
+}
 $root = Split-Path -Parent $PSScriptRoot
-$staging = Join-Path $env:RUNNER_TEMP "mybrewfolio-sync-msix"
+$tempRoot = if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:RUNNER_TEMP }
+$staging = Join-Path $tempRoot "mybrewfolio-sync-msix"
 if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
 New-Item -ItemType Directory -Path (Join-Path $staging "Assets") | Out-Null
 Copy-Item $Executable (Join-Path $staging "MyBrewFolioSync.exe")

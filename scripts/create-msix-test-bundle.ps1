@@ -8,8 +8,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($IdentityName -notmatch '^[A-Za-z0-9.-]{3,50}$') {
+  throw "Invalid MSIX identity name: $IdentityName"
+}
 $root = Split-Path -Parent $PSScriptRoot
-$bundle = Join-Path $env:RUNNER_TEMP "mybrewfolio-sync-msix-test"
+$tempRoot = if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { [System.IO.Path]::GetTempPath() } else { $env:RUNNER_TEMP }
+$bundle = Join-Path $tempRoot "mybrewfolio-sync-msix-test"
 $expectedVclibsName = "Microsoft.VCLibs.140.00.UWPDesktop"
 $expectedVclibsPublisher = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
 $minimumVclibsVersion = [version]"14.0.24217.0"
@@ -151,7 +155,7 @@ try {
 
   Compress-Archive -Path (Join-Path $bundle "*") -DestinationPath $Output -Force
 
-  $verificationDirectory = Join-Path $env:RUNNER_TEMP "mybrewfolio-sync-msix-test-verification"
+  $verificationDirectory = Join-Path $tempRoot "mybrewfolio-sync-msix-test-verification"
   if (Test-Path $verificationDirectory) {
     Remove-Item -Recurse -Force $verificationDirectory
   }

@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "mybrewfolio-sync"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2446,9 +2446,11 @@ dependencies = [
  "rand 0.8.7",
  "reqwest 0.12.28",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -2464,6 +2466,7 @@ dependencies = [
  "url",
  "uuid",
  "windows 0.61.3",
+ "zeroize",
 ]
 
 [[package]]
