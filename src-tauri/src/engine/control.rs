@@ -109,7 +109,17 @@ impl SyncEngine {
                         }
                     }
                 }
-            }; // Drop the action and its machine locks before acknowledging cancellation.
+            };
+            // A lease renewal failure can cancel an ordinary manual sync on a
+            // newly added installation, too. Leave concurrent scheduler progress alone.
+            if result.is_err()
+                && (matches!(operation["type"].as_str(), Some("sync_now" | "retry"))
+                    || operation["payload"]["afterInitialSync"] == true)
+            {
+                if let Ok(_sync) = self.sync_lock.try_lock() {
+                    self.clear_sync_progress().await;
+                }
+            }
             let completion = match result {
                 Ok(result) => json!({"status":"completed", "result":result}),
                 Err(error) => {
@@ -133,6 +143,10 @@ impl SyncEngine {
         kind: &str,
         payload: &Value,
     ) -> Result<Value, EngineError> {
+        if kind == "sync_now" && payload["initialSync"].as_bool() == Some(true) {
+            self.ensure_first_import().await?;
+            return Ok(json!({"ok":true}));
+        }
         if kind == "sync_now" || kind == "retry" {
             {
                 let _lock = self.sync_lock.lock().await;
@@ -200,6 +214,23 @@ impl SyncEngine {
         }
     }
 
+    async fn ensure_first_import(&self) -> Result<(), EngineError> {
+        // The scheduler may already be importing this installation. A successful
+        // no-op (setup still missing or address changed) is not a finished import.
+        for _ in 0..900 {
+            if self.status().await.last_sync_at.is_some() {
+                return Ok(());
+            }
+            match self.sync_with_retries().await {
+                Err(EngineError::Busy) => tokio::time::sleep(StdDuration::from_secs(1)).await,
+                Ok(()) if self.status().await.last_sync_at.is_some() => return Ok(()),
+                Ok(()) => return Err(CloudError::Rejected.into()),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(EngineError::Busy)
+    }
+
     async fn prepare_control_notes(&self, id: &str, payload: &Value) -> Result<Value, EngineError> {
         if payload["afterInitialSync"].as_bool() != Some(true) {
             let preview = self
@@ -210,25 +241,9 @@ impl SyncEngine {
                 json!({"backupId":preview["backupId"],"alreadyEnabled":preview["alreadyEnabled"]}),
             );
         }
-        // The background first sync may already hold the machine lock while it uploads a
-        // long history. Wait for it instead of failing the server-owned setup action.
-        let mut synchronized = false;
-        for _ in 0..900 {
-            if self.status().await.last_sync_at.is_some() {
-                synchronized = true;
-                break;
-            }
-            match self.sync_with_retries().await {
-                Err(EngineError::Busy) => tokio::time::sleep(StdDuration::from_secs(1)).await,
-                Ok(()) => {
-                    synchronized = true;
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if !synchronized {
-            return Err(EngineError::Busy);
+        if payload["fromImportOnly"].as_bool() != Some(true) {
+            // Compatibility with APIs that combine initial sync and Notes setup.
+            self.ensure_first_import().await?;
         }
         let device_id = self.device_id()?;
         let backup = self
@@ -475,5 +490,38 @@ mod tests {
         );
         engine.disconnect().await.unwrap();
         assert!(engine.headless_pairing().await.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod first_import_tests {
+    use super::*;
+    use crate::engine::tests::{
+        cloud_server, configure_test_cloud, connect_test_engine, test_engine,
+    };
+
+    #[tokio::test]
+    async fn import_and_notes_follow_up_do_not_repeat_a_finished_machine_scan() {
+        let (mut engine, _directory) = test_engine();
+        let cloud = cloud_server(vec![r#"{"backup":{"id":"first-backup"}}"#]).await;
+        configure_test_cloud(&mut engine, &cloud);
+        connect_test_engine(&engine);
+        engine.status.write().await.last_sync_at = Some("2026-01-01T00:00:00Z".into());
+        engine
+            .execute_control_action("one", "", "sync_now", &json!({"initialSync":true}))
+            .await
+            .unwrap();
+        // A restart between commands clears local status. Only the server verifies the import.
+        engine.status.write().await.last_sync_at = None;
+        let result = engine
+            .execute_control_action(
+                "two",
+                "",
+                "notes_prepare",
+                &json!({"afterInitialSync":true, "fromImportOnly":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["backupId"], "first-backup");
     }
 }

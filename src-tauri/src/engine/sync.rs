@@ -769,6 +769,21 @@ impl SyncEngine {
                 }
                 Err(error) => return Err(error.into()),
             };
+            let configured = state
+                .get("source")
+                .and_then(|source| {
+                    source
+                        .get("initial_sync_configured_at")
+                        .or_else(|| source.get("initialSyncConfiguredAt"))
+                })
+                .is_some_and(|value| !value.is_null());
+            let first_sync = self.status().await.last_sync_at.is_none();
+            // Older APIs reject unknown progress phases. Always show these locally.
+            let publish_phases = !cloud_unreachable && state["firstSyncPhases"] == 1;
+            if configured && first_sync && deferred_started.is_none() {
+                self.report_first_phase(&device_id, SyncProgressPhase::Connecting, publish_phases)
+                    .await?;
+            }
             let local = match GaggiMateClient::new(&host) {
                 Ok(local) => local.with_reachability_notifier(reachable_sender.clone()),
                 Err(LocalError::Unreachable) if deferred_started.is_some() => {
@@ -783,20 +798,19 @@ impl SyncEngine {
                 local.brew_status().await
             };
             if brewing == Some(true) || (brewing.is_none() && deferred_started.is_some()) {
+                if configured && first_sync && brewing == Some(true) {
+                    self.report_first_phase(
+                        &device_id,
+                        SyncProgressPhase::WaitingForBrew,
+                        publish_phases,
+                    )
+                    .await?;
+                }
                 return Ok(self
                     .defer_for_brew(&host, &device_id, deferred_started)
                     .await);
             }
             *self.deferred_brew.lock().await = None;
-            let configured = state
-                .get("source")
-                .and_then(|source| {
-                    source
-                        .get("initial_sync_configured_at")
-                        .or_else(|| source.get("initialSyncConfiguredAt"))
-                })
-                .is_some_and(|value| !value.is_null());
-            let first_sync = self.status().await.last_sync_at.is_none();
             self.process_profile_store_operations(&local, &device_id, 0)
                 .await?;
             // Maintenance is optional on older firmware/API deployments. Its read/report
@@ -809,6 +823,7 @@ impl SyncEngine {
                         .setting("machine_host")?
                         .unwrap_or_else(|| "gaggimate.local".into());
                     if !local.matches_host(&current_host) {
+                        self.clear_sync_progress().await;
                         return Ok(SyncAttempt::Complete);
                     }
                     local.maintenance().await
@@ -834,9 +849,12 @@ impl SyncEngine {
                 .as_deref()
                 != Some(TWO_WAY_NOTES_PROTOCOL_VERSION)
             {
-                self.cloud
-                    .heartbeat(&device_id, true, None, None, None)
-                    .await?;
+                // The first progress heartbeat already advertised the capability.
+                if !(first_sync && publish_phases) {
+                    self.cloud
+                        .heartbeat(&device_id, true, None, None, None)
+                        .await?;
+                }
                 self.store.set_setting(
                     TWO_WAY_NOTES_PROTOCOL_ANNOUNCED_SETTING,
                     TWO_WAY_NOTES_PROTOCOL_VERSION,
@@ -852,7 +870,16 @@ impl SyncEngine {
                     .setting("machine_host")?
                     .unwrap_or_else(|| "gaggimate.local".into());
                 if !local.matches_host(&current_host) {
+                    self.clear_sync_progress().await;
                     return Ok(SyncAttempt::Complete);
+                }
+                if first_sync {
+                    self.report_first_phase(
+                        &device_id,
+                        SyncProgressPhase::ReadingProfiles,
+                        publish_phases,
+                    )
+                    .await?;
                 }
                 self.queue_local_changes_with_progress(
                     &local,

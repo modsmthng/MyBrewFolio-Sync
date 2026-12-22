@@ -7,7 +7,7 @@ use crate::{
     cloud::{CloudClient, CloudError},
     credentials::CredentialStore,
     local::{normalize_host, GaggiMateClient},
-    model::{AppStatus, NoteBackupSummary, SyncProgress},
+    model::{AppStatus, NoteBackupSummary, SyncProgress, SyncProgressPhase},
     store::AppStore,
 };
 
@@ -96,6 +96,12 @@ impl SyncEngine {
         machine_id: &str,
         device_id: &str,
     ) -> Result<(), EngineError> {
+        // The primary engine survives a change of account or installation.
+        // Never use a previous attachment's success to skip the new import.
+        let previous_device = self.status.read().await.this_device_id.clone();
+        if previous_device.as_deref().is_some_and(|id| id != device_id) {
+            self.reset_machine_status().await?;
+        }
         self.store.set_setting("source_id", machine_id)?;
         self.store.set_setting("device_id", device_id)?;
         self.store.remove_setting("reconnect_required_reason")?;
@@ -117,14 +123,41 @@ impl SyncEngine {
     pub async fn clear_local_account_data(&self) -> Result<(), EngineError> {
         let _guards = self.pause_operations().await;
         self.store.clear_account_data()?;
-        let mut status = self.status.write().await;
-        status.connected = false;
-        status.this_device_id = None;
-        status.sync_progress = None;
-        status.last_error = None;
-        status.last_error_code = None;
-        status.last_error_at = None;
-        status.issues.clear();
+        self.reset_machine_status().await
+    }
+
+    async fn reset_machine_status(&self) -> Result<(), EngineError> {
+        *self.deferred_brew.lock().await = None;
+        let host = self
+            .store
+            .setting("machine_host")?
+            .unwrap_or_else(|| "gaggimate.local".into());
+        *self.status.write().await = AppStatus {
+            connected: false,
+            machine_host: host,
+            machine_reachable: false,
+            syncing: false,
+            last_sync_at: None,
+            last_error: None,
+            last_error_code: None,
+            last_error_at: None,
+            sync_progress: None,
+            profiles: 0,
+            shots: 0,
+            notes: 0,
+            conflicts: 0,
+            suppressed: 0,
+            initial_sync_configured: false,
+            duplicate_policy: "reuse_matching".into(),
+            notes_sync_status: "one_way".into(),
+            notes_sync_target_device_id: None,
+            notes_sync_writer_device_id: None,
+            this_device_id: None,
+            notes_sync_intro_seen: self.store.setting("notes_sync_intro_seen")?.as_deref()
+                == Some("1"),
+            note_backups: Vec::new(),
+            issues: Vec::new(),
+        };
         Ok(())
     }
 
@@ -137,21 +170,49 @@ impl SyncEngine {
         status
     }
 
+    pub(super) async fn report_first_phase(
+        &self,
+        device_id: &str,
+        phase: SyncProgressPhase,
+        publish: bool,
+    ) -> Result<(), EngineError> {
+        self.report_sync_progress(
+            device_id,
+            SyncProgress {
+                phase,
+                scanned_shots: 0,
+                total_shots: 0,
+                uploaded_items: None,
+                total_items: None,
+            },
+            publish,
+        )
+        .await
+    }
+
     pub(super) async fn report_sync_progress(
         &self,
         device_id: &str,
         progress: SyncProgress,
         publish: bool,
     ) -> Result<(), EngineError> {
-        self.mark_machine_reachable().await;
+        let reachable = progress.phase != SyncProgressPhase::Connecting;
+        if reachable {
+            self.mark_machine_reachable().await;
+        }
         {
             let mut status = self.status.write().await;
             status.sync_progress = Some(progress.clone());
         }
-        eprintln!("{}", sync_progress_log_line(&progress));
+        let line = sync_progress_log_line(&progress);
+        if let Ok(Some(machine)) = self.store.setting("source_id") {
+            eprintln!("Machine {machine}: {line}");
+        } else {
+            eprintln!("{line}");
+        }
         if publish {
             self.cloud
-                .heartbeat(device_id, true, None, None, Some(&progress))
+                .heartbeat(device_id, reachable, None, None, Some(&progress))
                 .await?;
         }
         Ok(())
@@ -446,36 +507,7 @@ impl SyncEngine {
         let _ = self.store.remove_setting("device_auth_expires");
         self.credentials.delete_pending_device_authorization()?;
         self.store.set_setting("headless_pairing_disabled", "1")?;
-        let host = self
-            .store
-            .setting("machine_host")?
-            .unwrap_or_else(|| "gaggimate.local".into());
-        *self.status.write().await = AppStatus {
-            connected: false,
-            machine_host: host,
-            machine_reachable: false,
-            syncing: false,
-            last_sync_at: None,
-            last_error: None,
-            last_error_code: None,
-            last_error_at: None,
-            sync_progress: None,
-            profiles: 0,
-            shots: 0,
-            notes: 0,
-            conflicts: 0,
-            suppressed: 0,
-            initial_sync_configured: false,
-            duplicate_policy: "reuse_matching".into(),
-            notes_sync_status: "one_way".into(),
-            notes_sync_target_device_id: None,
-            notes_sync_writer_device_id: None,
-            this_device_id: None,
-            notes_sync_intro_seen: self.store.setting("notes_sync_intro_seen")?.as_deref()
-                == Some("1"),
-            note_backups: Vec::new(),
-            issues: Vec::new(),
-        };
+        self.reset_machine_status().await?;
         Ok(serde_json::json!({
             "serverRevoked": server_revoked,
             "credentialsRemoved": credentials_removed,

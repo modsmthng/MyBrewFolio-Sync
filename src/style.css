@@ -53,6 +53,7 @@ input:focus { box-shadow: 0 0 0 3px rgba(50, 107, 142, .2); border-color: #326b8
 .status-error { color: #9d3038; background: #f4dfe0; }
 .status-working { color: #275e80; background: #dce9f0; }
 .status-idle { color: #536476; background: #dde3e8; }
+progress { width: 100%; accent-color: #e07035; }
 .central-status { position: fixed; z-index: 60; top: 14px; left: 50%; width: min(680px, calc(100% - 28px)); transform: translateX(-50%); padding: 11px 16px; border: 1px solid rgba(50,107,142,.32); border-radius: 16px; color: #275e80; background: rgba(236,244,248,.96); box-shadow: 0 12px 32px rgba(26,45,62,.18); font-size: 13px; text-align: center; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 .central-status-error { color: #8d343a; border-color: rgba(157,48,56,.35); background: rgba(249,231,232,.97); }
 .central-status-success { color: #1f684d; border-color: rgba(49,115,90,.35); background: rgba(229,242,235,.97); }

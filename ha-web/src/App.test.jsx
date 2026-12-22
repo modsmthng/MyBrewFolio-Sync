@@ -27,14 +27,24 @@ describe('Home Assistant setup', () => {
       body: JSON.stringify({ action: 'connectMachine', machineId: 'existing-id', host: '192.168.1.42' }),
     })));
   });
-  it('allows a new machine for an empty account', async () => {
+  it.each(['gaggimate.local', 'gaggimate-office.local'])('allows a new machine for an empty account (%s)', async host => {
     render(<App />);
     await screen.findByLabelText('Machine selection');
     fireEvent.change(screen.getByLabelText('Machine selection'), { target: { value: 'new' } });
     fireEvent.input(screen.getByLabelText('New machine name'), { target: { value: 'Office' } });
-    fireEvent.input(screen.getByLabelText('Local address'), { target: { value: 'gaggimate.local' } });
+    fireEvent.input(screen.getByLabelText('Local address'), { target: { value: host } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect machine' }));
-    await waitFor(() => expect(fetch).toHaveBeenCalledWith('./api/action', expect.objectContaining({ body: JSON.stringify({ action: 'addMachine', name: 'Office', host: 'gaggimate.local' }) })));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith('./api/action', expect.objectContaining({ body: JSON.stringify({ action: 'addMachine', name: 'Office', host }) })));
+  });
+  it('shows progress for the selected machine and links directly to its settings', async () => {
+    const machine = { machineId: 'office', name: 'Office', initialSyncConfigured: true, machineHost: 'office.local',
+      syncProgress: { phase: 'reading_history', scannedShots: 2, totalShots: 8 } };
+    fetch.mockImplementation(url => reply(url === './api/machines' ? { machines: [] } :
+      { status: { connected: true, machines: [machine] }, setup: { state: 'ready' }, csrfToken: 'csrf' }));
+    render(<App />);
+    expect(await screen.findByText('Reading history: 2 of 8 brews')).toBeTruthy();
+    expect(screen.getByRole('progressbar').value).toBe(2);
+    expect(screen.getByRole('link', { name: /Sync settings in MyBrewFolio/ }).href).toContain('?machine=office');
   });
   it('requires confirmation before disconnecting the account', async () => {
     render(<App />);

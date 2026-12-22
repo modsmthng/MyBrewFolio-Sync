@@ -14,6 +14,10 @@ Choose the installation that works for you:
 
 In the desktop app, choose **Connect MyBrewFolio** and approve the connection in your browser. Add a new machine or select an existing account machine and enter its local address. Then open **Account → MyBrewFolio Sync**, choose your import preference, and start the first sync. You can add more machines later.
 
+All installations accept a private LAN IP or a `.local` hostname. For example, if you set **Hostname** to `gaggimate-kitchen` in GaggiMate, enter `gaggimate-kitchen.local` in Sync. If the device or container running Sync cannot resolve the name, use the machine’s private LAN IP.
+
+You can follow the first import on the machine’s Sync page. Once it finishes, choose **Review Notes setup** to review changes or **Not now** to continue with one-way imports. Edits are only sent back after you confirm activation.
+
 ## How Sync works
 
 Sync automatically imports shots and profiles from GaggiMate into MyBrewFolio. It catches up after an offline period, and each machine has its own status and sync cycle. Manage the schedule, matching, conflicts and resync in **Account → MyBrewFolio Sync**. Removing a machine from an installation leaves its MyBrewFolio history intact.

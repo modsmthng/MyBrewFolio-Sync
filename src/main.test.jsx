@@ -280,6 +280,9 @@ describe('dashboard decisions', () => {
         totalItems: 40,
       }),
     ).toBe('Uploading: 25 of 40 items');
+    expect(syncProgressMessage({ phase: 'connecting' })).toContain('Connecting');
+    expect(syncProgressMessage({ phase: 'reading_profiles' })).toContain('Reading profiles');
+    expect(syncProgressMessage({ phase: 'waiting_for_brew' })).toContain('Waiting for the brew');
     expect(syncProgressMessage({ phase: 'finishing' })).toBe('Finishing your first sync…');
   });
 
@@ -380,6 +383,13 @@ describe('Sync interface', () => {
     expect(screen.queryByRole('region', { name: 'First sync setup' })).toBeNull();
   });
 
+  it('shows a deferred brew even between scheduled checks and disables duplicate syncs', () => {
+    render(<Dashboard status={{ ...status, syncing: false, syncProgress: { phase: 'waiting_for_brew' } }}
+      refresh={vi.fn()} onDisconnected={vi.fn()} disconnectRequestToken={0} />);
+    expect(screen.getByText(/Waiting for the brew/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /First sync/ }).disabled).toBe(true);
+  });
+
   it('shows Sync cards as soon as first sync is started in MyBrewFolio', () => {
     const view = render(<Dashboard status={{ ...status, initialSyncConfigured: false }} refresh={vi.fn()} onDisconnected={vi.fn()} disconnectRequestToken={0} />);
     expect(screen.getByRole('heading', { name: 'First Sync' })).toBeTruthy();
@@ -388,6 +398,18 @@ describe('Sync interface', () => {
     expect(screen.getByText('Last successful sync')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sync now' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Manage Sync in MyBrewFolio' })).toBeTruthy();
+  });
+
+  it('does not carry primary progress into an older secondary machine snapshot', () => {
+    const progress = { phase: 'reading_history', scannedShots: 3, totalShots: 25 };
+    const [kitchen, office] = multiMachineStatus.machines;
+    const snapshot = { ...multiMachineStatus, syncProgress: progress,
+      machines: [{ ...kitchen, syncProgress: progress }, office] };
+    render(<Dashboard status={snapshot} refresh={vi.fn()} onDisconnected={vi.fn()} disconnectRequestToken={0} />);
+    expect(screen.getByRole('progressbar').value).toBe(3);
+    fireEvent.click(screen.getByRole('button', { name: /Office office.local/ }));
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sync now' }).disabled).toBe(false);
   });
 
   it('renames and removes only the selected machine', async () => {
@@ -404,13 +426,13 @@ describe('Sync interface', () => {
     expect(invoke).not.toHaveBeenCalledWith('disconnect_account');
   });
 
-  it('connects with the selected machine address', async () => {
+  it.each(['192.168.1.42', 'gaggimate-kitchen.local'])('connects with the selected machine address (%s)', async host => {
     const refresh = vi.fn();
     render(<Setup status={status} refresh={refresh} externalNotice={null} />);
-    fireEvent.input(screen.getByPlaceholderText('gaggimate.local'), { target: { value: '192.168.1.42' } });
+    fireEvent.input(screen.getByPlaceholderText('gaggimate.local'), { target: { value: host } });
     fireEvent.input(screen.getByRole('textbox', { name: 'Machine name in MyBrewFolio' }), { target: { value: ' Kitchen ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect MyBrewFolio' }));
-    await vi.waitFor(() => expect(invoke).toHaveBeenNthCalledWith(1, 'set_machine_host', { host: '192.168.1.42' }));
+    await vi.waitFor(() => expect(invoke).toHaveBeenNthCalledWith(1, 'set_machine_host', { host }));
     expect(invoke).toHaveBeenNthCalledWith(2, 'begin_oauth', { machineName: 'Kitchen' });
   });
 

@@ -2,6 +2,7 @@
 :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; color: #263d59; background: #edf2f5; --brand: #e07035; --surface: #fff; --border: #bcc9d5; --muted: #52667c; --error: #922f37; --focus: #326b8e; }
 * { box-sizing: border-box; }
 body { margin: 0; }
+progress { width: 100%; accent-color: var(--brand); }
 .shell { max-width: 760px; padding: 28px 20px; margin: auto; }
 .brand { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; color: var(--muted); }
 .brand img { width: 170px; height: auto; }

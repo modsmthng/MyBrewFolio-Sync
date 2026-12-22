@@ -252,6 +252,50 @@ async fn updates_status_counts_and_notes_metadata_from_cloud_state() {
 }
 
 #[tokio::test]
+async fn changing_the_attachment_resets_only_its_prior_import_and_notes_status() {
+    let (engine, _directory) = test_engine();
+    engine.set_host("kitchen.local").await.unwrap();
+    engine
+        .set_machine_attachment("kitchen", "original")
+        .await
+        .unwrap();
+    let state = json!({
+        "source": { "initial_sync_configured_at": "2026-08-20T10:00:00Z",
+                    "last_sync_at": "2026-08-20T11:00:00Z",
+                    "notes_sync_status": "two_way", "notes_sync_writer_device_id": "original" },
+        "items": [{ "kind": "shot" }]
+    });
+    engine.update_from_cloud_state(&state).await;
+    engine
+        .set_machine_attachment("kitchen", "original")
+        .await
+        .unwrap();
+    assert!(engine.status().await.last_sync_at.is_some());
+    engine
+        .set_machine_attachment("kitchen", "rotated")
+        .await
+        .unwrap();
+    let rotated = engine.status().await;
+    assert_eq!(rotated.this_device_id.as_deref(), Some("rotated"));
+    assert!(rotated.last_sync_at.is_none());
+    assert_eq!(rotated.notes_sync_status, "one_way");
+
+    engine.update_from_cloud_state(&state).await;
+    engine.clear_local_account_data().await.unwrap();
+    engine
+        .set_machine_attachment("new-account-machine", "new")
+        .await
+        .unwrap();
+    let fresh = engine.status().await;
+    assert!(fresh.connected);
+    assert_eq!(fresh.machine_host, "kitchen.local");
+    assert_eq!(fresh.shots, 0);
+    assert!(!fresh.initial_sync_configured);
+    assert!(fresh.last_sync_at.is_none());
+    assert!(fresh.notes_sync_writer_device_id.is_none());
+}
+
+#[tokio::test]
 async fn diagnose_reports_queue_counts_and_actionable_guidance() {
     let (engine, _directory) = test_engine();
     engine
@@ -318,7 +362,15 @@ async fn host_and_local_preferences_round_trip_without_network_access() {
     let (engine, _directory) = test_engine();
     engine.set_host("127.0.0.1:8088").await.expect("host saved");
     assert_eq!(engine.status().await.machine_host, "127.0.0.1:8088");
+    engine
+        .set_host("GaggiMate-Kitchen.local")
+        .await
+        .expect("custom hostname saved");
     assert!(engine.set_host("https://public.example").await.is_err());
+    assert_eq!(
+        engine.status().await.machine_host,
+        "gaggimate-kitchen.local"
+    );
     assert!(!engine.hide_app_icon().expect("default icon setting"));
     engine.set_hide_app_icon(true).expect("icon hidden");
     assert!(engine.hide_app_icon().expect("icon setting"));
@@ -416,7 +468,7 @@ async fn brewing_defers_machine_reads_until_a_status_check_after_thirty_seconds(
     });
     let (mut engine, _directory) = test_engine();
     let (mut other, _other_directory) = test_engine();
-    let response = r#"{"source":{"initialSyncConfiguredAt":"2026-08-01T00:00:00Z"},"items":[],"operations":[],"results":[{"index":0,"status":"created"},{"index":1,"status":"created"},{"index":2,"status":"created"}]}"#;
+    let response = r#"{"firstSyncPhases":1,"source":{"initialSyncConfiguredAt":"2026-08-01T00:00:00Z"},"items":[],"operations":[],"results":[{"index":0,"status":"created"},{"index":1,"status":"created"},{"index":2,"status":"created"}]}"#;
     let api_url = cloud_server(vec![response; 40]).await;
     configure_test_cloud(&mut engine, &api_url);
     connect_test_engine(&engine);
@@ -455,6 +507,10 @@ async fn brewing_defers_machine_reads_until_a_status_check_after_thirty_seconds(
             super::super::SyncAttempt::WaitingForBrew(at)
                 if at == tokio::time::Instant::now() + Duration::from_secs(30)
         ));
+        assert_eq!(
+            engine.status().await.sync_progress.unwrap().phase,
+            crate::model::SyncProgressPhase::WaitingForBrew
+        );
         tokio::time::advance(Duration::from_secs(29)).await;
         other
             .sync_once()

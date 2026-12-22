@@ -5,6 +5,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY vite.ha.config.js ./
 COPY ha-web ./ha-web
+COPY src/SyncProgress.jsx ./src/SyncProgress.jsx
 COPY assets ./assets
 RUN npm run build:ha
 

@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use crate::{
     cloud::{CloudClient, CloudError, PendingOAuth},
     credentials::CredentialStore,
-    local::{GaggiMateClient, LocalError},
+    local::{uses_local_hostname, GaggiMateClient, LocalError},
     model::{AppStatus, IndexEntry, SyncObject, SyncProgress, SyncProgressPhase},
     profile_image::device_image,
     store::{AppStore, StoreError},
@@ -762,6 +762,9 @@ pub(super) fn api_timestamp(value: DateTime<Utc>) -> String {
 
 pub(super) fn sync_progress_log_line(progress: &SyncProgress) -> String {
     match progress.phase {
+        SyncProgressPhase::Connecting => "First sync: Connecting to GaggiMate…".into(),
+        SyncProgressPhase::WaitingForBrew => "First sync: Waiting for the brew to finish…".into(),
+        SyncProgressPhase::ReadingProfiles => "First sync: Reading profiles…".into(),
         SyncProgressPhase::ReadingHistory => format!(
             "First sync: Reading history: {} of {} brews",
             progress.scanned_shots, progress.total_shots
@@ -775,16 +778,18 @@ pub(super) fn sync_progress_log_line(progress: &SyncProgress) -> String {
     }
 }
 
+pub const DOCKER_HOST_GUIDANCE: &str = "For the default machine, set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to its private LAN IP and recreate the container. For additional machines, use mybrewfolio-syncd host set PRIVATE_IP --machine MACHINE_ID.";
+
 fn gaggimate_unreachable_guidance(host: &str) -> Value {
-    let message = if host.eq_ignore_ascii_case("gaggimate.local") {
-        "GaggiMate could not be reached. Docker and NAS containers may not resolve gaggimate.local. Set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to GaggiMate's private LAN IP, then recreate the Sync container."
+    let message = if uses_local_hostname(host) {
+        format!("GaggiMate could not be reached. Docker and NAS containers may not resolve .local hostnames. {DOCKER_HOST_GUIDANCE}")
     } else {
-        "GaggiMate could not be reached through the configured private LAN address. Check that GaggiMate is online and reachable from the Docker or NAS network."
+        "GaggiMate could not be reached through the configured private LAN address. Check that GaggiMate is online and reachable from the Docker or NAS network.".into()
     };
     json!({
         "code": "GAGGIMATE_UNREACHABLE",
         "message": message,
-        "nextCommand": format!("host set {host}"),
+        "nextCommand": "host set PRIVATE_IP --machine MACHINE_ID",
     })
 }
 
@@ -796,8 +801,8 @@ fn local_error_guidance(status: &AppStatus) -> Option<Value> {
         }
         "GAGGIMATE_HOST_INVALID" => Some(json!({
             "code": code,
-            "message": "The configured GaggiMate address is invalid. Use gaggimate.local or a private LAN IP address.",
-            "nextCommand": "host set <private-lan-ip>",
+            "message": "The configured GaggiMate address is invalid. Use a .local hostname or a private LAN IP address.",
+            "nextCommand": "host set PRIVATE_IP --machine MACHINE_ID",
         })),
         "GAGGIMATE_DATA_INVALID" => Some(json!({
             "code": code,

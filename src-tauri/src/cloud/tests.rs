@@ -745,6 +745,8 @@ async fn cloud_operations_use_the_documented_authenticated_endpoints() {
             || request.contains("Authorization: Bearer valid-access")
     ));
     assert!(requests[0].contains("installationId"));
+    assert!(requests[0].contains("separateInitialSync"));
+    assert!(requests[0].contains("syncRuntime"));
     assert!(
         requests
             .iter()

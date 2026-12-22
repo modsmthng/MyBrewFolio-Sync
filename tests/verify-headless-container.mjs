@@ -74,6 +74,21 @@ try {
   assert.equal(status.machineHost, '192.168.42.2');
   await remove(recreated);
 
+  // Reuse an existing installation with a custom .local name, then verify
+  // a CLI edit persists when the Compose override is removed.
+  const renamed = `${prefix}-renamed`;
+  await start(renamed, volumes[0], ['-e', 'MYBREWFOLIO_SYNC_GAGGIMATE_HOST=gaggimate-kitchen.local']);
+  const machineHost = async name =>
+    JSON.parse(await docker('exec', name, 'mybrewfolio-syncd', 'status')).machineHost;
+  assert.equal(await machineHost(renamed), 'gaggimate-kitchen.local');
+  await docker('exec', renamed, 'mybrewfolio-syncd', 'host', 'set', 'office.local:8080');
+  await remove(renamed);
+  const restored = `${prefix}-restored`;
+  await start(restored, volumes[0]);
+  assert.equal(await machineHost(restored), 'office.local:8080');
+  assert.equal((await docker('exec', restored, 'sha256sum', '/data/state.key')).split(' ')[0], keyDigest);
+  await remove(restored);
+
   // Move only this test's key to a separate volume and verify the legacy key-file
   // override works without creating a replacement in /data.
   await docker('run', '--rm', '--network', 'none', '--user', '0:0', '--entrypoint', 'sh',

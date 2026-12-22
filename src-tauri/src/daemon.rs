@@ -5,8 +5,8 @@ use std::{env, fs, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use chrono::{SecondsFormat, Utc};
 use mybrewfolio_sync_lib::{
     credentials::{CredentialStore, EncryptedFileCredentialStore},
-    engine::{EngineError, SyncEngine},
-    local::LocalError,
+    engine::{EngineError, SyncEngine, DOCKER_HOST_GUIDANCE},
+    local::{uses_local_hostname, LocalError},
     machines::{MachineManager, MachineSyncError},
     model::SyncIssue,
     store::AppStore,
@@ -58,14 +58,14 @@ fn daemon_error(message: &str) {
 
 fn sync_attempt_message(error: &EngineError, machine_host: &str) -> String {
     match error {
-        EngineError::Local(LocalError::Unreachable) if machine_host == "gaggimate.local" => {
-            "Sync attempt failed after its automatic retries: GaggiMate could not be reached. Sync will resume on the selected interval. Docker/NAS: gaggimate.local may not resolve inside containers. Set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to GaggiMate's private LAN IP, then recreate the Sync container.".into()
+        EngineError::Local(LocalError::Unreachable) if uses_local_hostname(machine_host) => {
+            format!("Sync attempt failed after its automatic retries: GaggiMate could not be reached. Sync will resume on the selected interval. Docker/NAS: .local hostnames may not resolve inside containers. {DOCKER_HOST_GUIDANCE}")
         }
         EngineError::Local(LocalError::Unreachable) => {
             "Sync attempt failed after its automatic retries: GaggiMate could not be reached through the configured private LAN address. Sync will resume on the selected interval. Check that GaggiMate is online and reachable from the Docker or NAS network.".into()
         }
         EngineError::Local(LocalError::InvalidHost) => format!(
-            "Sync configuration needs attention: {error}. Set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to gaggimate.local or GaggiMate's private LAN IP, then recreate the Sync container."
+            "Sync configuration needs attention: {error}. {DOCKER_HOST_GUIDANCE}"
         ),
         EngineError::Local(LocalError::UnsupportedShotFormat(_)) => format!(
             "Sync needs an update: {error}. Update MyBrewFolio Sync before retrying this shot."
@@ -88,12 +88,12 @@ fn sync_issue_message(issue: &SyncIssue, machine_host: &str) -> String {
     } else {
         " Retrying automatically.".into()
     };
-    let docker_advice = if machine_host.eq_ignore_ascii_case("gaggimate.local")
+    let docker_advice = if uses_local_hostname(machine_host)
         && issue.reason.contains("could not be reached")
     {
-        " Docker/NAS: gaggimate.local may not resolve inside containers. Set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to GaggiMate's private LAN IP, then recreate the Sync container."
+        format!(" Docker/NAS: .local hostnames may not resolve inside containers. {DOCKER_HOST_GUIDANCE}")
     } else {
-        ""
+        String::new()
     };
     format!(
         "Sync item needs another attempt: {}{}{}{}",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { request, pairingLink } from './api.js';
+import { SyncMeter, syncProgressMessage } from '../../src/SyncProgress.jsx';
 import logo from '../../assets/textlogosync.svg';
 
 const ACCOUNT = 'https://mybrewfolio.com/account/sync';
@@ -16,8 +17,10 @@ function Machine({ machine, act, busy }) {
     if (previous.current.host !== machine.machineHost) setHost(machine.machineHost);
     previous.current = { name: machine.name, host: machine.machineHost };
   }, [machine.name, machine.machineHost]);
+  const settings = `${ACCOUNT}?machine=${encodeURIComponent(machine.machineId)}`;
   let statusLabel = 'Not reachable';
-  if (machine.syncing) statusLabel = 'Synchronizing…';
+  if (machine.syncProgress) statusLabel = 'First sync';
+  else if (machine.syncing) statusLabel = 'Synchronizing…';
   else if (machine.machineReachable) statusLabel = 'Reachable';
   return <section className="card">
     <header className="machine-heading"><h2>{machine.name}</h2>
@@ -25,7 +28,9 @@ function Machine({ machine, act, busy }) {
     </header>
     <p className="muted">{machine.lastSyncAt ? `Last sync: ${new Date(machine.lastSyncAt).toLocaleString()}` : 'Not synced yet'}</p>
     {machine.lastError && <p role="status" className="error">{/* NOSONAR intentional live status */}{machine.lastError}</p>}
-    {!machine.initialSyncConfigured && <p>Choose your import preference in <a href={ACCOUNT} {...external}>MyBrewFolio</a> to start the first sync.</p>}
+    {machine.syncProgress && <><p role="status">{syncProgressMessage(machine.syncProgress)}</p><SyncMeter progress={machine.syncProgress} /></>}
+    {machine.initialSyncConfigured && !machine.lastSyncAt && !machine.lastError && !machine.syncProgress && !machine.syncing && <p>Waiting for the first sync.</p>}
+    {!machine.initialSyncConfigured && <p>Choose your import preference in <a href={settings} {...external}>MyBrewFolio</a> to start the first sync.</p>}
     <form onSubmit={event => { event.preventDefault(); act({ action: 'renameMachine', machineId: machine.machineId, name }); }}>
       <label>Machine name<input value={name} maxLength={24} required onInput={event => setName(event.target.value)} /></label>
       <button type="submit" disabled={busy || name === machine.name}>Save name</button>
@@ -35,7 +40,7 @@ function Machine({ machine, act, busy }) {
       <button type="submit" disabled={busy || host === machine.machineHost}>Save address</button>
     </form>
     <p className="muted">{machine.shots} brews · {machine.profiles} profiles · {machine.notes} notes</p>
-    <div className="actions"><a href={ACCOUNT} {...external}>Sync settings in MyBrewFolio ↗</a>
+    <div className="actions"><a href={settings} {...external}>Sync settings in MyBrewFolio ↗</a>
       <button className="text-button" disabled={busy} onClick={() => setRemove(true)}>Remove connection</button></div>
     {remove && <div className="confirmation" role="group" aria-label={`Remove ${machine.name}`}>{/* NOSONAR named group for confirmation actions */}
       <p>Disconnect this installation from {machine.name}? Your MyBrewFolio history and the machine's content remain available.</p>

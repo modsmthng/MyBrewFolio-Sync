@@ -161,6 +161,9 @@ fn companion_capabilities() -> Value {
         "syncControl": 1,
         "syncSchedule": 1,
         "initialNotesActivation": 1,
+        "separateInitialSync": 1,
+        "syncRuntime": if cfg!(feature = "headless-web") { "home_assistant" }
+            else if cfg!(feature = "headless") { "headless" } else { "desktop" },
         "syncProgress": 1,
         "multiMachine": 1,
     })

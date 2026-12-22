@@ -37,8 +37,9 @@ impl SetupState {
             Self::MachineSelectionRequired =>
                 "Account connected; machine selection required. Run inside this container:\n  mybrewfolio-syncd machines list\n  mybrewfolio-syncd machines add --existing MACHINE_ID HOST\nTo create a new machine instead:\n  mybrewfolio-syncd machines add NAME HOST\nReplace MACHINE_ID with the chosen account machine ID and HOST with its local GaggiMate address. Quote NAME if it contains spaces.".into(),
             Self::MachinesConnected(ids) => format!(
-                "MyBrewFolio account and {} machine(s) connected. Finish setup or manage Sync at https://mybrewfolio.com/account/sync",
-                ids.len()
+                "MyBrewFolio account and {} machine(s) connected. Finish setup or manage Sync at {}",
+                ids.len(), ids.iter().map(|id| format!("https://mybrewfolio.com/account/sync?machine={id}"))
+                    .collect::<Vec<_>>().join("\n")
             ),
         }
     }
@@ -383,6 +384,11 @@ mod tests {
         let attached = || SetupState::MachinesConnected(vec!["machine-1".into()]);
         let message = notices.observe(Ok(attached())).unwrap().unwrap();
         assert!(message.contains("1 machine(s) connected"));
+        assert!(message.contains("account/sync?machine=machine-1"));
+        let multi =
+            SetupState::MachinesConnected(vec!["kitchen".into(), "office".into()]).message();
+        assert!(multi.contains("account/sync?machine=kitchen"));
+        assert!(multi.contains("account/sync?machine=office"));
         assert!(
             message.contains("Finish setup or manage Sync at https://mybrewfolio.com/account/sync")
         );

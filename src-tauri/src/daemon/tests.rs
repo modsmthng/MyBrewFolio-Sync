@@ -63,11 +63,11 @@ fn expected_busy_syncs_are_not_written_as_errors() {
 fn retry_logs_are_timestamped_and_include_docker_guidance() {
     let message = sync_attempt_message(
         &EngineError::Local(LocalError::Unreachable),
-        "gaggimate.local",
+        "gaggimate-kitchen.local:8080",
     );
     assert_eq!(
             timestamped_log_line("2026-09-18T14:30:00Z", &message),
-            "2026-09-18T14:30:00Z Sync attempt failed after its automatic retries: GaggiMate could not be reached. Sync will resume on the selected interval. Docker/NAS: gaggimate.local may not resolve inside containers. Set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to GaggiMate's private LAN IP, then recreate the Sync container."
+            "2026-09-18T14:30:00Z Sync attempt failed after its automatic retries: GaggiMate could not be reached. Sync will resume on the selected interval. Docker/NAS: .local hostnames may not resolve inside containers. For the default machine, set MYBREWFOLIO_SYNC_GAGGIMATE_HOST to its private LAN IP and recreate the container. For additional machines, use mybrewfolio-syncd host set PRIVATE_IP --machine MACHINE_ID."
         );
 }
 

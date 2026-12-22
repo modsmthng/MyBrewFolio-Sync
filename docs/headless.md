@@ -22,11 +22,13 @@ volumes:
   sync-data:
 ```
 
-1. If Docker cannot resolve `gaggimate.local`, replace it with the machine's fixed private LAN IP.
+1. Set `MYBREWFOLIO_SYNC_GAGGIMATE_HOST` to the machine’s private LAN IP or a single device name ending in `.local`, such as `gaggimate-kitchen.local`. An optional port is supported. If the container cannot resolve the name, use a fixed private LAN IP.
 2. Run `docker compose up -d`, then open the logs with `docker compose logs -f sync`.
 3. Follow the connection link in the logs and sign in to MyBrewFolio. The link renews automatically if unused.
 4. If your account has no machines, Sync creates the first one using the configured address. If it already has machines, [choose or add a machine](#multiple-machines) explicitly.
 5. Open [Account → MyBrewFolio Sync](https://mybrewfolio.com/account/sync), choose the machine's import preference and select **Save and start first sync**.
+
+Follow the first import on the machine’s Sync page or in the container logs. After import, choose **Review Notes setup** or **Not now**. Two-way Notes is optional.
 
 Keep the container and its `/data` volume. Closing the logs does not stop Sync. Account connection alone does not start the first import; you must save the import preference.
 
@@ -68,7 +70,7 @@ docker compose exec sync mybrewfolio-syncd host set 192.168.1.45 --machine MACHI
 docker compose exec sync mybrewfolio-syncd diagnose --machine MACHINE_ID
 ```
 
-With one machine, the selection can be omitted. `machines` commands take an ID directly. Change the first machine's address in the container environment and recreate the container; if the variable is omitted, `host set` can save it locally. Additional addresses are stored in `/data`.
+With one machine, the selection can be omitted. `machines` commands take an ID directly. Change the account’s default machine address in the container environment and recreate the container; if the variable is omitted, `host set` can save it locally. Additional addresses are stored in `/data`.
 
 ## Everyday use and troubleshooting
 

@@ -547,6 +547,20 @@ async fn keeps_first_sync_progress_visible_until_a_terminal_heartbeat() {
 
 #[test]
 fn formats_first_sync_progress_for_container_logs() {
+    for (phase, expected) in [
+        (SyncProgressPhase::Connecting, "Connecting"),
+        (SyncProgressPhase::ReadingProfiles, "Reading profiles"),
+        (SyncProgressPhase::WaitingForBrew, "Waiting for the brew"),
+    ] {
+        assert!(sync_progress_log_line(&SyncProgress {
+            phase,
+            scanned_shots: 0,
+            total_shots: 0,
+            uploaded_items: None,
+            total_items: None,
+        })
+        .contains(expected));
+    }
     assert_eq!(
         sync_progress_log_line(&SyncProgress {
             phase: SyncProgressPhase::Uploading,
@@ -599,6 +613,11 @@ fn diagnostics_explain_docker_local_hostname_recovery_without_exposing_an_ip() {
     let message = report[0]["message"].as_str().expect("message");
     assert!(message.contains("MYBREWFOLIO_SYNC_GAGGIMATE_HOST"));
     assert!(message.contains("private LAN IP"));
+    assert!(message.contains("default machine"));
+    assert_eq!(
+        report[0]["nextCommand"],
+        "host set PRIVATE_IP --machine MACHINE_ID"
+    );
     assert!(!message.contains("192.168."));
 }
 

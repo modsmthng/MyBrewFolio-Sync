@@ -66,7 +66,7 @@ fn brewing_from_status(message: &Value) -> Option<bool> {
 
 #[derive(Debug, Error)]
 pub enum LocalError {
-    #[error("Use gaggimate.local or a private local IP address")]
+    #[error("Use a .local hostname or a private LAN IP address")]
     InvalidHost,
     #[error("The GaggiMate could not be reached")]
     Unreachable,
@@ -167,10 +167,24 @@ struct LocalTarget {
     port: u16,
 }
 
+fn valid_local_hostname(host: &str) -> bool {
+    host.strip_suffix(".local").is_some_and(|name| {
+        (1..=63).contains(&name.len())
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn uses_local_hostname(value: &str) -> bool {
+    local_target(value).is_ok_and(|target| valid_local_hostname(&target.host))
+}
+
 fn local_target(value: &str) -> Result<LocalTarget, LocalError> {
     let input = value.trim().trim_end_matches('.').to_lowercase();
     if input.is_empty()
         || input.contains("//")
+        || input.contains('\\')
         || input.contains('/')
         || input.contains('?')
         || input.contains('#')
@@ -201,7 +215,7 @@ fn local_target(value: &str) -> Result<LocalTarget, LocalError> {
         .trim_end_matches(']')
         .to_lowercase();
     let allowed =
-        host == "gaggimate.local" || host.parse::<IpAddr>().map(private_address).unwrap_or(false);
+        valid_local_hostname(&host) || host.parse::<IpAddr>().map(private_address).unwrap_or(false);
     if !allowed {
         return Err(LocalError::InvalidHost);
     }
@@ -1055,6 +1069,35 @@ mod tests {
         assert!(normalize_host("8.8.8.8:8088").is_err());
         assert!(normalize_host("example.com").is_err());
         assert!(normalize_host("https://gaggimate.local").is_err());
+    }
+
+    #[test]
+    fn custom_local_machine_names_support_ports_and_one_device_label() {
+        assert_eq!(
+            normalize_host(" GaggiMate-Kitchen.Local. ").unwrap(),
+            "gaggimate-kitchen.local"
+        );
+        assert_eq!(
+            normalize_host("office2.local:8080").unwrap(),
+            "office2.local:8080"
+        );
+        assert!(uses_local_hostname("Kitchen.local:8080"));
+        assert!(!uses_local_hostname("192.168.1.23:8080"));
+        assert!(normalize_host(&format!("{}.local", "a".repeat(63))).is_ok());
+        assert!(normalize_host(&format!("{}.local", "a".repeat(64))).is_err());
+        for value in [
+            ".local",
+            "a.b.local",
+            "a.local.example",
+            "a.local:0",
+            "-a.local",
+            "a-.local",
+            "a_b.local",
+            "a.local/path",
+            r"a.local\path",
+        ] {
+            assert!(normalize_host(value).is_err(), "{value}");
+        }
     }
 
     #[test]

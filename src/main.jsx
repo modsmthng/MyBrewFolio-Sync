@@ -7,6 +7,8 @@ import { getVersion } from '@tauri-apps/api/app';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import './style.css';
+import { SyncMeter, syncProgressMessage } from './SyncProgress.jsx';
+export { syncProgressMessage };
 import syncLogo from '../assets/textlogosync.svg';
 
 function SyncLogo({ compact = false }) {
@@ -44,17 +46,6 @@ export const FIRST_SYNCHRONIZATION_MESSAGE =
 
 export function firstSynchronizationInProgress(status) {
   return Boolean(status?.connected && status?.syncing && !status?.lastSyncAt && !status?.lastError);
-}
-
-export function syncProgressMessage(progress) {
-  if (!progress) return '';
-  if (progress.phase === 'reading_history') {
-    return `Reading history: ${progress.scannedShots} of ${progress.totalShots} brews`;
-  }
-  if (progress.phase === 'uploading') {
-    return `Uploading: ${progress.uploadedItems || 0} of ${progress.totalItems || 0} items`;
-  }
-  return 'Finishing your first sync…';
 }
 
 const initialStatus = {
@@ -164,8 +155,8 @@ const syncActivityLabels = {
 
 function visibleDashboardStatus(activeSyncActivity, status, message, engineError) {
   if (engineError) return engineError;
+  if (status?.syncProgress) return `First sync: ${syncProgressMessage(status.syncProgress)}`;
   if (!activeSyncActivity) return message;
-  if (status.syncProgress) return `First sync: ${syncProgressMessage(status.syncProgress)}`;
   if (firstSynchronizationInProgress(status)) return FIRST_SYNCHRONIZATION_MESSAGE;
   return syncActivityLabels[activeSyncActivity];
 }
@@ -441,7 +432,9 @@ export function Dashboard({ status, refresh, onDisconnected, disconnectRequestTo
   const machineId = machineIdOf(selectedMachine);
   let machineStatus = status;
   if (machines) {
-    machineStatus = selectedMachine ? { ...status, ...selectedMachine, connected: true } : null;
+    // The top-level status belongs to the primary machine. Older snapshots
+    // can omit optional fields on additional machines.
+    machineStatus = selectedMachine ? { ...initialStatus, ...selectedMachine, connected: true } : null;
   }
   const hasMachine = Boolean(machineStatus);
   const [autostart, setAutostart] = useState(true);
@@ -679,7 +672,7 @@ export function Dashboard({ status, refresh, onDisconnected, disconnectRequestTo
     }
   };
 
-  const activeSyncActivity = syncActivity || (machineStatus?.syncing ? 'sync' : '');
+  const activeSyncActivity = syncActivity || (machineStatus?.syncProgress ? 'first-sync' : machineStatus?.syncing ? 'sync' : '');
   const engineError = dashboardEngineError(machineStatus, acknowledgedLastError);
   const visibleStatusMessage = visibleDashboardStatus(activeSyncActivity, machineStatus, message, engineError);
   const visibleStatusTone = statusTone(activeSyncActivity, message, messageTone, engineError);
@@ -743,10 +736,11 @@ function MachineDashboardCards({ status, hasMachine, selectedMachineId, busy, ac
         </section>
       ) : (
         <>
+          <SyncMeter progress={status.syncProgress} />
           <section className="overview card">
             <div><small>Last successful sync</small><strong>{formatDate(status.lastSyncAt)}</strong></div>
-            <button type="button" className="primary compact-button" disabled={busy || status.syncing} onClick={syncNow}>
-              <ActionLabel active={activeSyncActivity === 'sync'} activeText="Syncing…">Sync now</ActionLabel>
+            <button type="button" className="primary compact-button" disabled={busy || status.syncing || Boolean(status.syncProgress)} onClick={syncNow}>
+              <ActionLabel active={activeSyncActivity === 'sync' || Boolean(status.syncProgress)} activeText={status.syncProgress ? 'First sync…' : 'Syncing…'}>Sync now</ActionLabel>
             </button>
           </section>
           <section className="counts">
