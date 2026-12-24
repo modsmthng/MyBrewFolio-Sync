@@ -19,6 +19,9 @@ use uuid::Uuid;
 
 mod account;
 
+#[cfg(feature = "headless")]
+pub use account::HeadlessPairingState;
+
 use crate::{
     cloud::{CloudClient, CloudError},
     credentials::CredentialStore,
@@ -63,7 +66,7 @@ impl MachineManager {
         Self::open_with_cloud(root, registry, credentials, cloud)
     }
 
-    fn open_with_cloud(
+    pub fn open_with_cloud(
         root: &Path,
         registry: Arc<AppStore>,
         credentials: Arc<dyn CredentialStore>,

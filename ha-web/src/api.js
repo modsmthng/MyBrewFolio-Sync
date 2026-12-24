@@ -27,3 +27,18 @@ export function pairingLink(value) {
       ? url.href : null;
   } catch { return null; }
 }
+
+// Only the cloud installation-approval page may be opened from a server-provided URL.
+export function approvalLink(value) {
+  try {
+    const url = new URL(value);
+    return url.origin === 'https://mybrewfolio.com'
+      && url.pathname === '/account/sync/installations'
+      && !url.search
+      && !url.href.includes('?')
+      && /^#approval=[0-9a-f]{48}$/i.test(url.hash)
+      && !url.username
+      && !url.password
+      ? url.href : null;
+  } catch { return null; }
+}

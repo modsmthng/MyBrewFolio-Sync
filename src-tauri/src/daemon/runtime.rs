@@ -4,7 +4,7 @@
 use super::serve_control_listener;
 use super::{
     daemon_error, first_sync_notice_due, should_log_sync_error, sync_attempt_message,
-    sync_issue_message, MachineManager, MachineSyncError, SyncEngine,
+    sync_issue_message, HeadlessPairingState, MachineManager, MachineSyncError, SyncEngine,
     FIRST_SYNCHRONIZATION_MESSAGE,
 };
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ use tokio::{sync::watch, task::JoinHandle};
 #[derive(Debug, PartialEq, Eq)]
 enum SetupState {
     Pairing(String),
+    InstallationApproval(String),
     Disconnected,
     MachineSelectionRequired,
     MachinesConnected(Vec<String>),
@@ -31,6 +32,9 @@ impl SetupState {
         match self {
             Self::Pairing(url) => format!(
                 "Connect MyBrewFolio: {url}\nOpen this link in your browser. It expires after 10 minutes. Waiting for account approval."
+            ),
+            Self::InstallationApproval(url) => format!(
+                "Approve this Sync installation in your MyBrewFolio browser session: {url}\nOpen this link in your browser. It expires after 10 minutes. Waiting for installation approval."
             ),
             Self::Disconnected =>
                 "MyBrewFolio is disconnected. To reconnect, run inside this container:\n  mybrewfolio-syncd auth begin".into(),
@@ -67,15 +71,25 @@ async fn poll_setup(
     account_initialized: &mut bool,
     initial_name: Option<String>,
 ) -> Result<SetupState, String> {
-    let (url, connected) = manager
+    match manager
         .headless_pairing_and_authorize(initial_name, *account_initialized)
-        .await?;
-    *account_initialized = connected;
-    if !connected {
-        return Ok(match url {
-            Some(url) => SetupState::Pairing(url),
-            None => SetupState::Disconnected,
-        });
+        .await?
+    {
+        HeadlessPairingState::Pairing(url) => {
+            *account_initialized = false;
+            return Ok(SetupState::Pairing(url));
+        }
+        HeadlessPairingState::InstallationApproval(url) => {
+            *account_initialized = false;
+            return Ok(SetupState::InstallationApproval(url));
+        }
+        HeadlessPairingState::Disconnected => {
+            *account_initialized = false;
+            return Ok(SetupState::Disconnected);
+        }
+        HeadlessPairingState::Connected => {
+            *account_initialized = true;
+        }
     }
     let mut attached = Vec::new();
     for (id, engine) in manager.active_engines().await {
@@ -171,6 +185,9 @@ fn retain_active_workers(
 fn setup_snapshot(outcome: &Result<SetupState, String>) -> Value {
     match outcome {
         Ok(SetupState::Pairing(url)) => json!({"state": "pairing", "verificationUrl": url}),
+        Ok(SetupState::InstallationApproval(url)) => {
+            json!({"state": "approval", "approvalUrl": url})
+        }
         Ok(SetupState::Disconnected) => json!({"state": "disconnected"}),
         Ok(SetupState::MachineSelectionRequired) => json!({"state": "machine_selection"}),
         Ok(SetupState::MachinesConnected(_)) => json!({"state": "ready"}),
@@ -334,7 +351,8 @@ pub(super) async fn run_daemon_with_setup(
 
 #[cfg(test)]
 mod tests {
-    use super::{retain_active_workers, MachineWorkers, SetupNotices, SetupState};
+    use super::{retain_active_workers, setup_snapshot, MachineWorkers, SetupNotices, SetupState};
+    use serde_json::json;
     use std::{
         collections::{HashMap, HashSet},
         time::Duration,
@@ -361,6 +379,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(renewed.contains("https://example.test/renewed"));
+    }
+
+    #[test]
+    fn installation_approval_is_exposed_separately_and_reemits_when_renewed() {
+        let mut notices = SetupNotices::default();
+        let first_url = format!(
+            "https://mybrewfolio.com/account/sync/installations#approval={}",
+            "a".repeat(48)
+        );
+        let second_url = format!(
+            "https://mybrewfolio.com/account/sync/installations#approval={}",
+            "b".repeat(48)
+        );
+        let first = SetupState::InstallationApproval(first_url.clone());
+        assert_eq!(
+            setup_snapshot(&Ok(SetupState::InstallationApproval(first_url.clone()))),
+            json!({"state": "approval", "approvalUrl": first_url})
+        );
+        let message = notices.observe(Ok(first)).unwrap().unwrap();
+        assert!(message.contains("Approve this Sync installation"));
+        assert!(message.contains(&first_url));
+        assert!(!message.contains("connected"));
+        assert!(notices
+            .observe(Ok(SetupState::InstallationApproval(first_url)))
+            .unwrap()
+            .is_none());
+        let renewed = notices
+            .observe(Ok(SetupState::InstallationApproval(second_url.clone())))
+            .unwrap()
+            .unwrap();
+        assert!(renewed.contains(&second_url));
     }
 
     #[test]

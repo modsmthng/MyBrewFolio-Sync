@@ -7,7 +7,7 @@ use mybrewfolio_sync_lib::{
     credentials::{CredentialStore, EncryptedFileCredentialStore},
     engine::{EngineError, SyncEngine, DOCKER_HOST_GUIDANCE},
     local::{uses_local_hostname, LocalError},
-    machines::{MachineManager, MachineSyncError},
+    machines::{HeadlessPairingState, MachineManager, MachineSyncError},
     model::SyncIssue,
     store::AppStore,
 };
@@ -580,12 +580,29 @@ async fn sync_all_machines(manager: &Arc<MachineManager>) -> Result<Value, Strin
     }
 }
 
+async fn poll_auth_step(manager: &MachineManager) -> Result<Value, String> {
+    if manager
+        .poll_device_oauth_and_authorize(Some("GaggiMate".into()))
+        .await?
+    {
+        return Ok(json!({"ok": true, "connected": true}));
+    }
+    let mut response = json!({"ok": true, "connected": false});
+    if let Some(url) = manager.installation_approval_url().await {
+        response["approvalUrl"] = Value::String(url.into());
+    }
+    Ok(response)
+}
+
 async fn execute_control_multi(
     manager: &Arc<MachineManager>,
     mut request: ControlRequest,
 ) -> Result<Value, String> {
     let (arguments, machine_id) = take_machine_selector(request.args)?;
     request.args = arguments;
+    if request.command == "auth" && request.args == ["poll"] {
+        return poll_auth_step(manager).await;
+    }
     if let Some(decisions) = request.decisions {
         if request.command != "notes"
             || request.args.len() != 3
@@ -883,7 +900,76 @@ async fn run_notes_wizard(command: &str, args: &[String], socket: &PathBuf) -> O
 }
 
 #[cfg(unix)]
+async fn proxy_auth_wait_with<F>(
+    socket: &PathBuf,
+    poll_interval: Duration,
+    timeout: Duration,
+    mut on_approval: F,
+) -> Result<Option<Value>, String>
+where
+    F: FnMut(&str),
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut shown_approval = None;
+    let mut connected_to_daemon = false;
+    let request = ControlRequest {
+        command: "auth".into(),
+        args: vec!["poll".into()],
+        decisions: None,
+    };
+    loop {
+        let Some(value) = proxy_control(socket, &request).await? else {
+            return if connected_to_daemon {
+                Err("MyBrewFolio Sync daemon stopped while waiting for authorization".into())
+            } else {
+                Ok(None)
+            };
+        };
+        connected_to_daemon = true;
+        if value.get("connected").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some(json!({"ok": true, "connected": true})));
+        }
+        if let Some(url) = value.get("approvalUrl").and_then(Value::as_str) {
+            if shown_approval.as_deref() != Some(url) {
+                on_approval(url);
+                shown_approval = Some(url.to_owned());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Device authorization timed out; run auth begin again".into());
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+#[cfg(unix)]
 async fn proxy_active_daemon(socket: &PathBuf, command: &str, args: &[String]) -> Option<ExitCode> {
+    if command == "auth"
+        && take_machine_selector(args.to_vec()).is_ok_and(|(selected, _)| selected == ["wait"])
+    {
+        return match proxy_auth_wait_with(
+            socket,
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+            |url| {
+                eprintln!(
+                    "Approve the Sync installation in your MyBrewFolio browser session: {url}"
+                );
+            },
+        )
+        .await
+        {
+            Ok(Some(value)) => {
+                print_json(value);
+                Some(ExitCode::SUCCESS)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("{error}");
+                Some(ExitCode::from(1))
+            }
+        };
+    }
     match proxy_control(
         socket,
         &ControlRequest {

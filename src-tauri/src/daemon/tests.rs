@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
+#[cfg(unix)]
+use super::{
+    bind_control_socket, proxy_auth_wait_with, proxy_control, serve_control,
+    serve_control_listener, ControlResponse,
+};
 use super::{
     confirmed, execute, execute_control, first_sync_notice_due, help_text, is_help_request,
     json_file, should_log_sync_error, sync_attempt_message, sync_issue_message,
     timestamped_log_line, ControlRequest, EngineError, SyncEngine, FIRST_SYNCHRONIZATION_MESSAGE,
 };
-#[cfg(unix)]
-use super::{proxy_control, serve_control, ControlResponse};
 use mybrewfolio_sync_lib::{
     credentials::EncryptedFileCredentialStore, local::LocalError, model::SyncIssue, store::AppStore,
 };
@@ -294,4 +297,132 @@ async fn local_control_socket_proxies_requests_and_rejects_invalid_input() {
     );
 
     task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxied_auth_wait_reports_installation_approval_url_to_caller() {
+    use mybrewfolio_sync_lib::{
+        cloud::CloudClient, credentials::CredentialStore, machines::MachineManager,
+        model::OAuthTokens,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let key = directory.path().join("key");
+    std::fs::write(&key, [9_u8; 32]).expect("key written");
+    let registry = Arc::new(AppStore::open(&directory.path().join("sync.sqlite")).expect("store"));
+    registry
+        .set_setting("installation_id", "22222222-2222-4222-8222-222222222222")
+        .expect("installation id");
+    let credentials: Arc<dyn CredentialStore> = Arc::new(
+        EncryptedFileCredentialStore::from_key_file(directory.path().join("credentials.enc"), &key)
+            .expect("credentials store"),
+    );
+    credentials
+        .save_tokens(&OAuthTokens {
+            access_token: "valid-access".into(),
+            refresh_token: Some("valid-refresh".into()),
+            expires_at: i64::MAX,
+        })
+        .expect("tokens saved");
+
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock api listener");
+    let api_url = format!(
+        "http://{}",
+        http_listener.local_addr().expect("mock api addr")
+    );
+    let approval_url = format!(
+        "{api_url}/account/sync/installations#approval={}",
+        "a".repeat(48)
+    );
+    let approval_body = serde_json::json!({
+        "approvalUrl": approval_url,
+        "token": "b".repeat(64),
+    })
+    .to_string();
+    let responses = vec![
+        (
+            "POST /v1/sync/installations ".to_owned(),
+            "409 Conflict",
+            r#"{"details":{"code":"SYNC_INSTALLATION_APPROVAL_REQUIRED"}}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installation-approvals ".to_owned(),
+            "201 Created",
+            approval_body,
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status ".to_owned(),
+            "200 OK",
+            r#"{"approved":false}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status ".to_owned(),
+            "200 OK",
+            r#"{"approved":true}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installations ".to_owned(),
+            "201 Created",
+            "{}".to_owned(),
+        ),
+        (
+            "GET /v1/sync/machines?".to_owned(),
+            "200 OK",
+            r#"{"machines":[{"id":"11111111-1111-4111-8111-111111111111","name":"Kitchen"}]}"#
+                .to_owned(),
+        ),
+    ];
+    let server = tokio::spawn(async move {
+        for (path, status, body) in responses {
+            let (mut stream, _) = http_listener.accept().await.expect("accept");
+            let mut input = [0_u8; 8192];
+            let count = stream.read(&mut input).await.expect("read");
+            assert!(String::from_utf8_lossy(&input[..count]).starts_with(&path));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("write");
+        }
+    });
+
+    let mut cloud = CloudClient::new(credentials.clone()).expect("cloud client");
+    cloud.config.api_url = api_url;
+    let manager = Arc::new(
+        MachineManager::open_with_cloud(directory.path(), registry, credentials, Arc::new(cloud))
+            .expect("manager"),
+    );
+
+    let socket = directory.path().join("control.sock");
+    let listener = bind_control_socket(&socket).await.expect("control socket");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let control_task = tokio::spawn(serve_control_listener(manager, listener, shutdown_rx));
+
+    let mut shown = Vec::new();
+    let result = proxy_auth_wait_with(
+        &socket,
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_secs(5),
+        |url| shown.push(url.to_owned()),
+    )
+    .await
+    .expect("proxied auth wait succeeds")
+    .expect("daemon handled auth wait");
+
+    assert_eq!(result, serde_json::json!({"ok": true, "connected": true}));
+    assert_eq!(shown, vec![approval_url]);
+
+    let _ = shutdown_tx.send(true);
+    let _ = control_task.await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("mock api finished")
+        .expect("mock api ok");
 }

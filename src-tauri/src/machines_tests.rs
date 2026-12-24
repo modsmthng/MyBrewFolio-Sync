@@ -239,7 +239,7 @@ async fn headless_registration_retry_then_explicit_attachment_survive_restart() 
             .headless_pairing_and_authorize(Some("GaggiMate".into()), false)
             .await
             .unwrap(),
-        (None, true)
+        super::HeadlessPairingState::Connected
     );
     assert!(manager.active_engines().await.is_empty());
     assert_eq!(
@@ -255,7 +255,7 @@ async fn headless_registration_retry_then_explicit_attachment_survive_restart() 
             .headless_pairing_and_authorize(Some("GaggiMate".into()), true)
             .await
             .unwrap(),
-        (None, true)
+        super::HeadlessPairingState::Connected
     );
     assert_eq!(
         manager.status_json().await["machines"][0]["machineId"],
@@ -270,12 +270,120 @@ async fn headless_registration_retry_then_explicit_attachment_survive_restart() 
             .headless_pairing_and_authorize(Some("GaggiMate".into()), false)
             .await
             .unwrap(),
-        (None, true)
+        super::HeadlessPairingState::Connected
     );
     let status = reopened.status_json().await;
     assert_eq!(status["connected"], true);
     assert_eq!(status["machines"].as_array().unwrap().len(), 1);
     assert_eq!(status["machines"][0]["machineHost"], "192.168.1.45");
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(feature = "headless")]
+#[tokio::test]
+async fn headless_installation_approval_returns_approval_state_until_confirmed() {
+    let installation_id = "22222222-2222-4222-8222-222222222222";
+    let directory = tempfile::tempdir().unwrap();
+    let registry = Arc::new(AppStore::open(&directory.path().join("sync.sqlite")).unwrap());
+    registry
+        .set_setting("installation_id", installation_id)
+        .unwrap();
+    registry
+        .set_setting("account_reconcile_pending", "1")
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let approval_url = format!(
+        "{api_url}/account/sync/installations#approval={}",
+        "a".repeat(48)
+    );
+    let approval_body = serde_json::json!({
+        "approvalUrl": approval_url,
+        "token": "b".repeat(64),
+    })
+    .to_string();
+    let responses = vec![
+        (
+            "POST /v1/sync/installations ".to_owned(),
+            "409 Conflict",
+            r#"{"details":{"code":"SYNC_INSTALLATION_APPROVAL_REQUIRED"}}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installation-approvals ".to_owned(),
+            "201 Created",
+            approval_body,
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status ".to_owned(),
+            "200 OK",
+            r#"{"approved":false}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installation-approvals/status ".to_owned(),
+            "200 OK",
+            r#"{"approved":true}"#.to_owned(),
+        ),
+        (
+            "POST /v1/sync/installations ".to_owned(),
+            "201 Created",
+            "{}".to_owned(),
+        ),
+        (
+            "GET /v1/sync/machines?".to_owned(),
+            "200 OK",
+            r#"{"machines":[]}"#.to_owned(),
+        ),
+    ];
+    let server = tokio::spawn(async move {
+        for (path, status, body) in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut input = [0_u8; 8192];
+            let count = stream.read(&mut input).await.unwrap();
+            assert!(String::from_utf8_lossy(&input[..count]).starts_with(&path));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let credentials: Arc<dyn CredentialStore> =
+        Arc::new(TestCredentials(StdMutex::new(Some(OAuthTokens {
+            access_token: "valid".into(),
+            refresh_token: Some("refresh".into()),
+            expires_at: i64::MAX,
+        }))));
+    let mut cloud = CloudClient::new(credentials.clone()).unwrap();
+    cloud.config.api_url = api_url;
+    let manager =
+        MachineManager::open_with_cloud(directory.path(), registry, credentials, Arc::new(cloud))
+            .unwrap();
+    assert_eq!(
+        manager
+            .headless_pairing_and_authorize(None, false)
+            .await
+            .unwrap(),
+        super::HeadlessPairingState::InstallationApproval(approval_url.clone())
+    );
+    assert_eq!(manager.status_json().await["connected"], false);
+    assert_eq!(
+        manager
+            .headless_pairing_and_authorize(None, false)
+            .await
+            .unwrap(),
+        super::HeadlessPairingState::InstallationApproval(approval_url)
+    );
+    assert_eq!(
+        manager
+            .headless_pairing_and_authorize(None, false)
+            .await
+            .unwrap(),
+        super::HeadlessPairingState::Connected
+    );
+    assert_eq!(manager.status_json().await["connected"], true);
     timeout(Duration::from_secs(5), server)
         .await
         .unwrap()

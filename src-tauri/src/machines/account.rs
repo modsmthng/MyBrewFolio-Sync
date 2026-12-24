@@ -10,6 +10,15 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+#[cfg(feature = "headless")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeadlessPairingState {
+    Pairing(String),
+    InstallationApproval(String),
+    Disconnected,
+    Connected,
+}
+
 impl MachineManager {
     pub async fn installation_approval_url(&self) -> Option<url::Url> {
         self.cloud.installation_approval_url().await
@@ -223,7 +232,7 @@ impl MachineManager {
         &self,
         initial_name: Option<String>,
         initialized: bool,
-    ) -> Result<(Option<String>, bool), String> {
+    ) -> Result<HeadlessPairingState, String> {
         if initialized
             && self
                 .credentials
@@ -231,7 +240,7 @@ impl MachineManager {
                 .map_err(|error| error.to_string())?
                 .is_some()
         {
-            return Ok((None, true));
+            return Ok(HeadlessPairingState::Connected);
         }
         let _account = self.account_gate.write().await;
         let has_tokens = self
@@ -280,15 +289,21 @@ impl MachineManager {
             .tokens()
             .map_err(|error| error.to_string())?
             .is_some();
-        if connected && !initialized {
-            if let Err(error) = self.after_oauth_authorized_inner(initial_name).await {
-                if let Some(approval) = self.installation_approval_url().await {
-                    return Ok((Some(approval.into()), false));
+        if connected {
+            if !initialized {
+                if let Err(error) = self.after_oauth_authorized_inner(initial_name).await {
+                    if let Some(approval) = self.installation_approval_url().await {
+                        return Ok(HeadlessPairingState::InstallationApproval(approval.into()));
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
+            return Ok(HeadlessPairingState::Connected);
         }
-        Ok((url, connected))
+        Ok(match url {
+            Some(url) => HeadlessPairingState::Pairing(url),
+            None => HeadlessPairingState::Disconnected,
+        })
     }
 
     /// Complete OAuth before any machine is selected. Existing account

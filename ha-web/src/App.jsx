@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { request, pairingLink } from './api.js';
+import { request, pairingLink, approvalLink } from './api.js';
 import { SyncMeter, syncProgressMessage } from '../../src/SyncProgress.jsx';
 import logo from '../../assets/textlogosync.svg';
 
@@ -81,6 +81,11 @@ function AddMachine({ machines, act, busy, loadMachines }) {
   </section>;
 }
 
+function setupHeading(setupState, connected) {
+  if (setupState === 'approval') return 'Approve this installation';
+  return connected ? 'Preparing your account' : 'Connect MyBrewFolio';
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState(null);
   const [accountMachines, setAccountMachines] = useState([]);
@@ -127,6 +132,7 @@ export function App() {
   const attached = status?.machines || [];
   const ids = new Set(attached.map(machine => machine.machineId));
   const verificationUrl = pairingLink(snapshot?.setup?.verificationUrl);
+  const approvalUrl = approvalLink(snapshot?.setup?.approvalUrl);
   return <main className="shell">
     <header className="brand"><img src={logo} alt="MyBrewFolio Sync" /><span>Home Assistant</span></header>
     <h1>Your brews, always in sync.</h1>
@@ -137,13 +143,18 @@ export function App() {
       {notice} <a href={ACCOUNT} {...external}>Open account ↗</a>
     </p>}
     {!snapshot && !connectionError && <p role="status">{/* NOSONAR intentional live status */}Loading Sync…</p>}
-    {snapshot && !ready && <section className="card"><h2>{status.connected ? 'Preparing your account' : 'Connect MyBrewFolio'}</h2>
+    {snapshot && !ready && <section className="card"><h2>{setupHeading(setupState, status.connected)}</h2>
       {setupState === 'error' && <p className="error" role="status">{/* NOSONAR intentional live status */}{snapshot.setup.error} Retrying automatically.</p>}
       {setupState === 'starting' && <p role="status">{/* NOSONAR intentional live status */}Starting the connection…</p>}
       {setupState === 'pairing' && <>
         <p>Sign in in a new browser tab. This page updates automatically after approval. Unused links expire after ten minutes and renew automatically.</p>
         {verificationUrl ? <a className="button primary" href={verificationUrl} {...external}>Connect MyBrewFolio ↗</a>
           : <p role="status">{/* NOSONAR intentional live status */}Waiting for a valid connection link…</p>}
+      </>}
+      {setupState === 'approval' && <>
+        <p>Approve this Sync installation in your signed-in MyBrewFolio browser session. This page updates automatically after approval. Unused links expire after ten minutes and renew automatically.</p>
+        {approvalUrl ? <a className="button primary" href={approvalUrl} {...external}>Approve installation ↗</a>
+          : <p role="status">{/* NOSONAR intentional live status */}Waiting for a valid approval link…</p>}
       </>}
       {!status.connected && ['disconnected', 'ready', 'machine_selection'].includes(setupState) && <button className="primary" disabled={busy} onClick={() => act({ action: 'connect' })}>Connect MyBrewFolio</button>}
     </section>}

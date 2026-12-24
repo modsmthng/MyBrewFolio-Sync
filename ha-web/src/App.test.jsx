@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { App } from './App.jsx';
-import { pairingLink, request } from './api.js';
+import { approvalLink, pairingLink, request } from './api.js';
 const status = { connected: true, machines: [] };
 const reply = body => Promise.resolve({ ok: true, json: async () => body });
 beforeEach(() => vi.stubGlobal('fetch', vi.fn((url) => reply(url === './api/machines' ? { machines: [{ id: 'existing-id', name: 'Kitchen' }] } : { status, setup: { state: 'machine_selection' }, csrfToken: 'csrf', version: '0.6.6' }))));
@@ -15,6 +15,23 @@ describe('Home Assistant setup', () => {
     expect(link.target).toBe('_blank');
     expect(link.href).toContain('user_code=abc');
     expect(screen.queryByText('Connect a machine')).toBeNull();
+  });
+  it('opens the installation approval page in another tab when a revoked account requires approval', async () => {
+    const code = 'a'.repeat(48);
+    const url = `https://mybrewfolio.com/account/sync/installations#approval=${code}`;
+    fetch.mockImplementation(() => reply({ status: { connected: false, machines: [] }, setup: { state: 'approval', approvalUrl: url }, csrfToken: 'csrf' }));
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Approve this installation' })).toBeTruthy();
+    const link = screen.getByRole('link', { name: 'Approve installation ↗' });
+    expect(link.target).toBe('_blank');
+    expect(link.href).toBe(url);
+    expect(screen.queryByText('Connect a machine')).toBeNull();
+  });
+  it('withholds invalid installation approval links instead of rendering an unsafe href', async () => {
+    fetch.mockImplementation(() => reply({ status: { connected: false, machines: [] }, setup: { state: 'approval', approvalUrl: 'https://mybrewfolio.com/account/sync/installations#approval=short' }, csrfToken: 'csrf' }));
+    render(<App />);
+    expect(await screen.findByText('Waiting for a valid approval link…')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Approve installation/ })).toBeNull();
   });
   it('connects an existing machine with a deliberate choice and a local address', async () => {
     render(<App />);
@@ -103,5 +120,23 @@ describe('Home Assistant setup', () => {
   it('allows only the exact production cloud pairing endpoint', () => {
     expect(pairingLink('https://mybrewfolio.com/v1/sync/device-auth/authorize?user_code=abc')).toContain('user_code=abc');
     for (const url of ['javascript:alert(1)', 'https://evil.test/v1/sync/device-auth/authorize', 'https://mybrewfolio.com.evil.test/v1/sync/device-auth/authorize', 'https://mybrewfolio.com/other', 'http://mybrewfolio.com/v1/sync/device-auth/authorize']) expect(pairingLink(url)).toBeNull();
+  });
+
+  it('allows only the exact production cloud installation approval endpoint', () => {
+    const valid = `https://mybrewfolio.com/account/sync/installations#approval=${'a1b2c3d4'.repeat(6)}`;
+    expect(approvalLink(valid)).toBe(valid);
+    for (const url of [
+      'javascript:alert(1)',
+      `https://evil.test/account/sync/installations#approval=${'a'.repeat(48)}`,
+      `https://mybrewfolio.com.evil.test/account/sync/installations#approval=${'a'.repeat(48)}`,
+      `http://mybrewfolio.com/account/sync/installations#approval=${'a'.repeat(48)}`,
+      `https://user:pass@mybrewfolio.com/account/sync/installations#approval=${'a'.repeat(48)}`,
+      `https://mybrewfolio.com/account/sync/installations?foo=1#approval=${'a'.repeat(48)}`,
+      `https://mybrewfolio.com/account/sync/installations?#approval=${'a'.repeat(48)}`,
+      `https://mybrewfolio.com/account/sync/installations#approval=${'a'.repeat(47)}`,
+      `https://mybrewfolio.com/account/sync/installations#approval=${'g'.repeat(48)}`,
+      'https://mybrewfolio.com/account/sync/installations',
+      'https://mybrewfolio.com/v1/sync/device-auth/authorize?user_code=abc',
+    ]) expect(approvalLink(url)).toBeNull();
   });
 });
